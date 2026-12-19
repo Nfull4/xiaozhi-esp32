@@ -11,8 +11,8 @@ on:
         description: "Varianten-Name aus config.json (1.75C = mit c am Ende)"
         default: "esp32-s3-touch-amoled-1.75c"
       language:
-        description: "Sprache (Kconfig-Name)"
-        default: "CONFIG_LANGUAGE_DE_DE"
+        description: "Sprache (Locale unter main/assets/locales, z.B. de-DE)"
+        default: "de-DE"
       ota_url:
         description: "OTA-URL (leer = Standard, kann am Geraet gesetzt werden)"
         default: ""
@@ -57,13 +57,13 @@ jobs:
           echo "--- config.json des Boards ---"
           cat "main/boards/${{ inputs.board_dir }}/config.json" || true
           echo "--- Sprachoptionen (Auszug) ---"
-          grep -n "LANGUAGE_DE\|LANGUAGE_EN_US\|LANGUAGE_ZH_CN" main/Kconfig.projbuild | head || true
+          ls main/assets/locales | head -50 || true
           echo "--- build.py Hilfe ---"
           python3 scripts/build.py --help || true
 
-      - name: Sprache (und optional OTA-URL) in sdkconfig.defaults setzen
+      - name: Optionale OTA-URL in sdkconfig.defaults setzen
         run: |
-          echo "${{ inputs.language }}=y" >> sdkconfig.defaults
+          touch sdkconfig.defaults
           if [ -n "${{ inputs.ota_url }}" ]; then
             echo "CONFIG_OTA_URL=\"${{ inputs.ota_url }}\"" >> sdkconfig.defaults
           fi
@@ -72,7 +72,7 @@ jobs:
       - name: Firmware bauen
         run: |
           . $HOME/esp-idf/export.sh
-          python3 scripts/build.py "${{ inputs.board_dir }}" --name "${{ inputs.variant_name }}"
+          python3 scripts/build.py "${{ inputs.board_dir }}" --name "${{ inputs.variant_name }}" --language "${{ inputs.language }}"
 
       - name: Ergebnis pruefen (Board + Sprache)
         run: |
