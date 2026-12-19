@@ -1,0 +1,67 @@
+name: Build XiaoZhi 1.75C Deutsch
+
+# Manuell starten: Reiter "Actions" -> "Build XiaoZhi 1.75C Deutsch" -> "Run workflow"
+on:
+  workflow_dispatch:
+    inputs:
+      board_dir:
+        description: "Board-Ordner (unter main/boards/)"
+        default: "waveshare/esp32-s3-touch-amoled-1.75c"
+      language:
+        description: "Sprache (Kconfig-Name)"
+        default: "CONFIG_LANGUAGE_DE_DE"
+      ota_url:
+        description: "OTA-URL (leer = Standard)"
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Projekt holen
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: ESP-IDF release/v6.1 installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+          git clone --depth 1 --recursive -b release/v6.1 https://github.com/espressif/esp-idf.git $HOME/esp-idf
+          $HOME/esp-idf/install.sh esp32s3
+
+      - name: Diagnose (Board, Sprache, build.py)
+        run: |
+          echo "--- Boards mit 1.75 im Namen ---"
+          find main/boards -maxdepth 2 -type d -name "*1.75*" || true
+          echo "--- Sprachoptionen ---"
+          grep -n "LANGUAGE_" main/Kconfig.projbuild | head -60 || true
+          echo "--- build.py Hilfe ---"
+          python3 scripts/build.py --help || true
+
+      - name: Sprache (und optional OTA-URL) in sdkconfig.defaults setzen
+        run: |
+          echo "${{ inputs.language }}=y" >> sdkconfig.defaults
+          if [ -n "${{ inputs.ota_url }}" ]; then
+            echo "CONFIG_OTA_URL=\"${{ inputs.ota_url }}\"" >> sdkconfig.defaults
+          fi
+          tail -5 sdkconfig.defaults
+
+      - name: Firmware bauen
+        run: |
+          . $HOME/esp-idf/export.sh
+          python3 scripts/build.py ${{ inputs.board_dir }}
+
+      - name: Ergebnis suchen
+        run: |
+          find . -name "merged-binary.bin" -o -name "*.zip" | grep -v esp-idf | head
+
+      - name: Firmware als Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-1.75c-deutsch
+          path: |
+            **/merged-binary.bin
+            releases/*.zip
+          if-no-files-found: error
