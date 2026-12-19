@@ -5,38 +5,59 @@ on:
   workflow_dispatch:
     inputs:
       board_dir:
-        description: "Board-Ordner (unter main/boards/)"
-        default: "waveshare/esp32-s3-touch-amoled-1.75c"
+        description: "Board-Verzeichnis (Pfad unter main/boards/)"
+        default: "waveshare/esp32-s3-touch-amoled-1.75"
+      variant_name:
+        description: "Varianten-Name aus config.json (1.75C = mit c am Ende)"
+        default: "esp32-s3-touch-amoled-1.75c"
       language:
         description: "Sprache (Kconfig-Name)"
         default: "CONFIG_LANGUAGE_DE_DE"
       ota_url:
-        description: "OTA-URL (leer = Standard)"
+        description: "OTA-URL (leer = Standard, kann am Geraet gesetzt werden)"
         default: ""
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Projekt holen
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: ESP-IDF aus dem Cache holen
+        id: idfcache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/esp-idf
+            ~/.espressif
+          key: esp-idf-release-v6.1-esp32s3-v1
+
       - name: ESP-IDF release/v6.1 installieren
+        if: steps.idfcache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
-          git clone --depth 1 --recursive -b release/v6.1 https://github.com/espressif/esp-idf.git $HOME/esp-idf
+          git clone --depth 1 --recursive --shallow-submodules -b release/v6.1 https://github.com/espressif/esp-idf.git $HOME/esp-idf
           $HOME/esp-idf/install.sh esp32s3
 
-      - name: Diagnose (Board, Sprache, build.py)
+      - name: Systempakete (bei Cache-Treffer)
+        if: steps.idfcache.outputs.cache-hit == 'true'
         run: |
-          echo "--- Boards mit 1.75 im Namen ---"
-          find main/boards -maxdepth 2 -type d -name "*1.75*" || true
-          echo "--- Sprachoptionen ---"
-          grep -n "LANGUAGE_" main/Kconfig.projbuild | head -60 || true
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build ccache libusb-1.0-0
+
+      - name: Diagnose (Boards, Sprache, Hilfe)
+        run: |
+          echo "--- Boards mit 1.75 ---"
+          python3 scripts/build.py --list-boards 2>&1 | grep -i "1.75" || true
+          echo "--- config.json des Boards ---"
+          cat "main/boards/${{ inputs.board_dir }}/config.json" || true
+          echo "--- Sprachoptionen (Auszug) ---"
+          grep -n "LANGUAGE_DE\|LANGUAGE_EN_US\|LANGUAGE_ZH_CN" main/Kconfig.projbuild | head || true
           echo "--- build.py Hilfe ---"
           python3 scripts/build.py --help || true
 
@@ -51,11 +72,22 @@ jobs:
       - name: Firmware bauen
         run: |
           . $HOME/esp-idf/export.sh
-          python3 scripts/build.py ${{ inputs.board_dir }}
+          python3 scripts/build.py "${{ inputs.board_dir }}" --name "${{ inputs.variant_name }}"
 
-      - name: Ergebnis suchen
+      - name: Ergebnis pruefen (Board + Sprache)
         run: |
-          find . -name "merged-binary.bin" -o -name "*.zip" | grep -v esp-idf | head
+          BIN=$(find . -name merged-binary.bin -not -path "./managed_components/*" | head -1)
+          echo "Datei: $BIN"
+          ls -l "$BIN"
+          BIN="$BIN" python3 - <<'PY'
+          import os
+          d = open(os.environ["BIN"], "rb").read()
+          def has(s): return s.encode("utf-8") in d
+          print("Board 1.75c       :", has("esp32-s3-touch-amoled-1.75c"))
+          print("Deutsch (Zuhoeren):", has("Zuh\u00f6ren"))
+          cn = [s for s in ("\u8046\u542c\u4e2d", "\u5f85\u547d") if has(s)]
+          print("Chinesische Display-Texte:", bool(cn))
+          PY
 
       - name: Firmware als Download bereitstellen
         uses: actions/upload-artifact@v4
@@ -63,5 +95,6 @@ jobs:
           name: xiaozhi-1.75c-deutsch
           path: |
             **/merged-binary.bin
+            !managed_components/**
             releases/*.zip
           if-no-files-found: error
