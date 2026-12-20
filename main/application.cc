@@ -828,10 +828,15 @@ void Application::CheckConversationTimeout() {
 #if CONFIG_LISTENING_TIMEOUT_SECONDS > 0
     // A lost "tts stop" must not leave the device in the speaking state forever.
     constexpr int kSilentSpeakingTimeoutSeconds = 60;
+    // Do not cut off a sentence in progress, but stay bounded when there is constant noise.
+    constexpr int kSentenceGraceSeconds = 15;
 
     const auto state = GetDeviceState();
     if (state == kDeviceStateListening && !pending_listening_start_) {
-        if (++listening_seconds_ >= CONFIG_LISTENING_TIMEOUT_SECONDS) {
+        ++listening_seconds_;
+        const int limit = CONFIG_LISTENING_TIMEOUT_SECONDS +
+                          (audio_service_.IsVoiceDetected() ? kSentenceGraceSeconds : 0);
+        if (listening_seconds_ >= limit) {
             ESP_LOGI(TAG, "Nothing heard for %d seconds, ending conversation", listening_seconds_);
             listening_seconds_ = 0;
             EndConversation();

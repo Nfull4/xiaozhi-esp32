@@ -58,6 +58,11 @@ public:
         WriteReg(0x62, 0x09); // set Main battery charger current to 300mA ( 0x08-200mA, 0x09-300mA, 0x0A-400mA )
         // Bit 4 enables charge termination. Without it the cell is held at 4.1V forever.
         WriteReg(0x63, 0x14); // stop charging once the current drops to 100mA
+
+        // Battery display: make sure detection, voltage measurement and fuel gauge are on
+        WriteReg(0x68, ReadReg(0x68) | 0x01); // battery detection
+        WriteReg(0x30, ReadReg(0x30) | 0x01); // battery voltage ADC
+        WriteReg(0x18, ReadReg(0x18) | 0x0A); // bit 3: fuel gauge, bit 1: cell charging
     }
 };
 
