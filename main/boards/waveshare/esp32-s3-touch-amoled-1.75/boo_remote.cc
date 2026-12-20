@@ -1,0 +1,159 @@
+#include "boo_remote.h"
+
+#include "application.h"
+#include "audio_codec.h"
+#include "backlight.h"
+#include "board.h"
+#include "settings.h"
+
+#include <cJSON.h>
+#include <esp_app_desc.h>
+#include <esp_http_server.h>
+#include <esp_log.h>
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <utility>
+
+#define TAG "BooRemote"
+
+namespace {
+constexpr int kPort = 8090;
+constexpr int kMaxBody = 512;
+
+std::function<void()> wake_up_;
+
+bool IsAuthorized(httpd_req_t* req) {
+    char sent[80] = {};
+    if (httpd_req_get_hdr_value_str(req, "X-Boo-Key", sent, sizeof(sent)) != ESP_OK) {
+        return false;
+    }
+    Settings settings("websocket", false);
+    const std::string key = settings.GetString("remote_key");
+    if (key.size() < 16 || key.size() != strlen(sent)) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < key.size(); i++) {
+        diff |= key[i] ^ sent[i];
+    }
+    return diff == 0;
+}
+
+esp_err_t Reject(httpd_req_t* req, const char* status) {
+    httpd_resp_set_status(req, status);
+    return httpd_resp_send(req, "", 0);
+}
+
+esp_err_t HandleStatus(httpd_req_t* req) {
+    if (!IsAuthorized(req)) {
+        return Reject(req, "403 Forbidden");
+    }
+    std::string json = Board::GetInstance().GetDeviceStatusJson();
+    const std::string version = esp_app_get_description()->version;
+    if (!json.empty() && json.back() == '}') {
+        json.pop_back();
+        json += ",\"version\":\"" + version + "\"}";
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json.data(), json.size());
+}
+
+// Body: {"volume":0-100,"brightness":5-100,"assets_url":"http://...","reboot":true}, all optional
+esp_err_t HandleSet(httpd_req_t* req) {
+    if (!IsAuthorized(req)) {
+        return Reject(req, "403 Forbidden");
+    }
+    if (req->content_len == 0 || req->content_len > kMaxBody) {
+        return Reject(req, "400 Bad Request");
+    }
+    std::string body(req->content_len, '\0');
+    size_t received = 0;
+    while (received < body.size()) {
+        int ret = httpd_req_recv(req, body.data() + received, body.size() - received);
+        if (ret <= 0) {
+            return ESP_FAIL;
+        }
+        received += ret;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return Reject(req, "400 Bad Request");
+    }
+    const cJSON* item = cJSON_GetObjectItem(root, "volume");
+    const int volume = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 100) : -1;
+    item = cJSON_GetObjectItem(root, "brightness");
+    const int brightness = cJSON_IsNumber(item) ? std::clamp(item->valueint, 5, 100) : -1;
+    item = cJSON_GetObjectItem(root, "assets_url");
+    const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
+    const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty();
+    cJSON_Delete(root);
+
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() == kDeviceStateUpgrading || app.GetDeviceState() == kDeviceStateStarting) {
+        return Reject(req, "409 Conflict");
+    }
+    // Settings are written on the main task like all other changes
+    app.Schedule([volume, brightness, assets_url]() {
+        auto& board = Board::GetInstance();
+        if (wake_up_) {
+            wake_up_();
+        }
+        if (volume >= 0) {
+            board.GetAudioCodec()->SetOutputVolume(volume);
+        }
+        if (brightness >= 0 && board.GetBacklight() != nullptr) {
+            {
+                Settings settings("display", true);
+                settings.SetInt("brightness", brightness);
+            }
+            board.GetBacklight()->SetBrightness(brightness);
+        }
+        if (!assets_url.empty()) {
+            Settings settings("assets", true);
+            settings.SetString("download_url", assets_url);
+        }
+    });
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, "{\"ok\":true}");
+    if (reboot) {
+        ESP_LOGW(TAG, "Restart requested by the app");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        app.Schedule([&app]() { app.Reboot(); });
+    }
+    return err;
+}
+}  // namespace
+
+void BooRemote::Start(std::function<void()> wake_up) {
+    static httpd_handle_t server = nullptr;
+    if (server != nullptr) {
+        return;
+    }
+    wake_up_ = std::move(wake_up);
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = kPort;
+    config.ctrl_port = 32790;  // The Wi-Fi setup page uses the default one
+    config.stack_size = 6144;
+    config.task_priority = 2;
+    config.max_open_sockets = 2;
+    config.lru_purge_enable = true;
+    if (esp_err_t err = httpd_start(&server, &config); err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start: %s", esp_err_to_name(err));
+        server = nullptr;
+        return;
+    }
+    httpd_uri_t status = {};
+    status.uri = "/boo/status";
+    status.method = HTTP_GET;
+    status.handler = HandleStatus;
+    httpd_register_uri_handler(server, &status);
+    httpd_uri_t set = {};
+    set.uri = "/boo/set";
+    set.method = HTTP_POST;
+    set.handler = HandleSet;
+    httpd_register_uri_handler(server, &set);
+    ESP_LOGI(TAG, "Ready on port %d", kPort);
+}

@@ -17,7 +17,9 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_lcd_panel_vendor.h>
+#include <algorithm>
 #include <driver/i2c_master.h>
+#include "boo_remote.h"
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
@@ -315,7 +317,7 @@ private:
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(20); });
+            GetBacklight()->SetBrightness(std::min<int>(20, GetBacklight()->brightness())); });
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness(); });
@@ -644,6 +646,11 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeOfflineTimer();
+    }
+
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        BooRemote::Start([this]() { power_save_timer_->WakeUp(); });
     }
 
     virtual AudioCodec* GetAudioCodec() override {

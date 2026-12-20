@@ -1,0 +1,13 @@
+#ifndef BOO_REMOTE_H
+#define BOO_REMOTE_H
+
+#include <functional>
+
+// Small HTTP interface for the phone app. Only the own server may use it: every request has to
+// carry the key that the server hands out together with the websocket settings.
+namespace BooRemote {
+// wake_up is called on the main task before a setting changes
+void Start(std::function<void()> wake_up);
+}  // namespace BooRemote
+
+#endif  // BOO_REMOTE_H
