@@ -113,24 +113,71 @@ public:
         // to ensure lvgl objects are created before accessing them
     }
 
-    // Sprechblase: Text liegt in einer abgerundeten Blase im sichtbaren Kreis, mit Zeilenumbruch
+    // Layout fuer das runde Display (466x466): alles liegt innerhalb des sichtbaren Kreises.
+    // Oben schmale Symbolleiste, darunter der Status, unten eine undurchsichtige Sprechblase.
     void ApplyBubbleStyle() {
         if (bottom_bar_ == nullptr) {
             return;
         }
-        auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
-        const int bubble_w = LV_HOR_RES * 66 / 100;
+        const int bubble_w = 280;
         lv_obj_set_width(bottom_bar_, bubble_w);
-        lv_obj_set_style_max_height(bottom_bar_, 190, 0);
-        lv_obj_set_style_radius(bottom_bar_, 30, 0);
-        lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_90, 0);
+        lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
+        lv_obj_set_style_max_height(bottom_bar_, 176, 0);
+        lv_obj_set_style_radius(bottom_bar_, 26, 0);
+        lv_obj_set_style_bg_color(bottom_bar_, lv_color_hex(0x16202B), 0);
+        lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bottom_bar_, 2, 0);
-        lv_obj_set_style_border_color(bottom_bar_, lvgl_theme->border_color(), 0);
-        lv_obj_set_style_pad_all(bottom_bar_, 14, 0);
-        lv_obj_set_style_translate_y(bottom_bar_, -48, 0);
+        lv_obj_set_style_border_color(bottom_bar_, lv_color_hex(0x3DA5F4), 0);
+        lv_obj_set_style_border_opa(bottom_bar_, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_left(bottom_bar_, 16, 0);
+        lv_obj_set_style_pad_right(bottom_bar_, 16, 0);
+        lv_obj_set_style_pad_top(bottom_bar_, 10, 0);
+        lv_obj_set_style_pad_bottom(bottom_bar_, 10, 0);
+        lv_obj_set_style_translate_y(bottom_bar_, -56, 0);
         if (chat_message_label_ != nullptr) {
-            lv_obj_set_width(chat_message_label_, bubble_w - 32);
+            lv_obj_set_width(chat_message_label_, bubble_w - 36);
             lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
+            lv_obj_set_style_text_color(chat_message_label_, lv_color_white(), 0);
+            lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+        }
+    }
+
+    void ApplyRoundLayout() {
+        // Obere Leiste: nur WLAN- und Stumm-Symbol, schmal und mittig (Ecken sind abgeschnitten)
+        if (top_bar_ != nullptr) {
+            lv_obj_set_width(top_bar_, 170);
+            lv_obj_set_style_bg_opa(top_bar_, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_pad_left(top_bar_, 8, 0);
+            lv_obj_set_style_pad_right(top_bar_, 8, 0);
+            lv_obj_set_style_pad_top(top_bar_, 22, 0);
+            lv_obj_set_style_pad_bottom(top_bar_, 4, 0);
+            lv_obj_align(top_bar_, LV_ALIGN_TOP_MID, 0, 0);
+        }
+        // Status-Text darunter, innerhalb der Kreisbreite
+        if (status_bar_ != nullptr) {
+            lv_obj_set_size(status_bar_, 300, 40);
+            lv_obj_set_style_pad_all(status_bar_, 0, 0);
+            lv_obj_align(status_bar_, LV_ALIGN_TOP_MID, 0, 58);
+            if (status_label_ != nullptr) {
+                lv_obj_set_width(status_label_, 270);
+                lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 0);
+            }
+            if (notification_label_ != nullptr) {
+                lv_obj_set_width(notification_label_, 270);
+                lv_obj_align(notification_label_, LV_ALIGN_CENTER, 0, 0);
+            }
+        }
+        // Warnung "Akku fast leer": schmaler, damit sie nicht an den runden Rand stoesst
+        if (low_battery_popup_ != nullptr) {
+            lv_obj_set_size(low_battery_popup_, 280, 72);
+            lv_obj_align(low_battery_popup_, LV_ALIGN_BOTTOM_MID, 0, -64);
+            lv_obj_set_style_radius(low_battery_popup_, 22, 0);
+            if (low_battery_label_ != nullptr) {
+                lv_obj_set_width(low_battery_label_, 244);
+                lv_label_set_long_mode(low_battery_label_, LV_LABEL_LONG_WRAP);
+                lv_obj_set_style_text_align(low_battery_label_, LV_TEXT_ALIGN_CENTER, 0);
+                lv_obj_center(low_battery_label_);
+            }
         }
     }
 
@@ -138,6 +185,7 @@ public:
         SpiLcdDisplay::SetTheme(theme);
         DisplayLockGuard lock(this);
         ApplyBubbleStyle();
+        ApplyRoundLayout();
     }
 
     virtual void SetupUI() override {
@@ -145,15 +193,8 @@ public:
         SpiLcdDisplay::SetupUI();
 
         DisplayLockGuard lock(this);
-        lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES*  0.1, 0);
-        lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES*  0.1, 0);
         ApplyBubbleStyle();
-        // Rundes Display: Die obere Leiste (WLAN, Stumm) liegt sonst in den abgeschnittenen Ecken
-        if (top_bar_ != nullptr) {
-            lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 0.22, 0);
-            lv_obj_set_style_pad_right(top_bar_, LV_HOR_RES * 0.22, 0);
-            lv_obj_set_style_pad_top(top_bar_, 18, 0);
-        }
+        ApplyRoundLayout();
         // Akku-Anzeige rechts neben dem Roboter, gross und im sichtbaren Bereich
         if (battery_label_ != nullptr) {
             lv_obj_set_parent(battery_label_, lv_screen_active());
