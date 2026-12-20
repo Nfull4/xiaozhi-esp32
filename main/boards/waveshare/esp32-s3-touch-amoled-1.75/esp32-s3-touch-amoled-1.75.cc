@@ -19,6 +19,7 @@
 #include <esp_lcd_panel_vendor.h>
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <driver/i2c_master.h>
 #include "boo_remote.h"
 #include <driver/spi_master.h>
@@ -66,6 +67,55 @@ public:
         WriteReg(0x30, ReadReg(0x30) | 0x01); // battery voltage ADC
         WriteReg(0x18, ReadReg(0x18) | 0x0A); // bit 3: fuel gauge, bit 1: cell charging
     }
+
+    bool HasBattery() {
+        TryReadReg(0x00, power_status_);
+        return (power_status_ & 0x08) != 0;
+    }
+
+    bool HasUsbPower() {
+        TryReadReg(0x00, power_status_);
+        return (power_status_ & 0x20) != 0;
+    }
+
+    int GetBatteryMillivolts() {
+        uint8_t high = 0;
+        uint8_t low = 0;
+        if (TryReadReg(0x34, high) && TryReadReg(0x35, low)) {
+            battery_mv_ = ((high & 0x1F) << 8) | low;
+        }
+        return battery_mv_;
+    }
+
+    // The fuel gauge reports 0 until it has learned the cell. Estimate from the voltage then,
+    // with the curve of a cell charged to 4.1 V.
+    int GetLevel() {
+        int level = GetBatteryLevel();
+        if (level > 0 && level <= 100) {
+            return level;
+        }
+        static constexpr struct {
+            int mv;
+            int percent;
+        } kCurve[] = {{3300, 0},  {3500, 4},  {3650, 12}, {3730, 25},
+                      {3790, 45}, {3870, 65}, {3980, 85}, {4080, 100}};
+        const int mv = GetBatteryMillivolts();
+        if (mv <= kCurve[0].mv) {
+            return 0;
+        }
+        for (size_t i = 1; i < std::size(kCurve); i++) {
+            if (mv < kCurve[i].mv) {
+                const auto& a = kCurve[i - 1];
+                const auto& b = kCurve[i];
+                return a.percent + (mv - a.mv) * (b.percent - a.percent) / (b.mv - a.mv);
+            }
+        }
+        return 100;
+    }
+
+private:
+    uint8_t power_status_ = 0x08;
+    int battery_mv_ = 0;
 };
 
 #define LCD_OPCODE_WRITE_CMD (0x02ULL)
@@ -649,7 +699,11 @@ public:
                              return "\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
-                                    "},\"i2c_failures\":" + std::to_string(I2cDevice::failures());
+                                    "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +
+                                    ",\"power\":{\"battery\":" + (pmic_->HasBattery() ? "true" : "false") +
+                                    ",\"usb\":" + (pmic_->HasUsbPower() ? "true" : "false") +
+                                    ",\"mv\":" + std::to_string(pmic_->GetBatteryMillivolts()) +
+                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) + "}";
                          });
     }
 
@@ -688,8 +742,8 @@ public:
             last_discharging_ = discharging;
         }
 
-        level = pmic_->GetBatteryLevel();
-        return true;
+        level = pmic_->GetLevel();
+        return pmic_->HasBattery();
     }
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
