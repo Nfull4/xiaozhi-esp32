@@ -297,6 +297,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            CheckConversationTimeout();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -700,8 +701,10 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    // Speech was recognized: allow extra time for the answer
+                    listening_seconds_ = -30;
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -815,8 +818,35 @@ void Application::EndConversation() {
     Schedule([this]() {
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
+            // Drop audio that is already buffered, otherwise the device keeps talking
+            audio_service_.ResetDecoder();
         }
     });
+}
+
+void Application::CheckConversationTimeout() {
+#if CONFIG_LISTENING_TIMEOUT_SECONDS > 0
+    // A lost "tts stop" must not leave the device in the speaking state forever.
+    constexpr int kSilentSpeakingTimeoutSeconds = 60;
+
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateListening && !pending_listening_start_) {
+        if (++listening_seconds_ >= CONFIG_LISTENING_TIMEOUT_SECONDS) {
+            ESP_LOGI(TAG, "Nothing heard for %d seconds, ending conversation", listening_seconds_);
+            listening_seconds_ = 0;
+            EndConversation();
+        }
+    } else if (state == kDeviceStateSpeaking && audio_service_.IsPlaybackIdle()) {
+        if (++silent_speaking_seconds_ >= kSilentSpeakingTimeoutSeconds) {
+            ESP_LOGW(TAG, "Speaking without audio for %d seconds, ending conversation",
+                     silent_speaking_seconds_);
+            silent_speaking_seconds_ = 0;
+            EndConversation();
+        }
+    } else {
+        silent_speaking_seconds_ = 0;
+    }
+#endif
 }
 
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
@@ -1041,6 +1071,8 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    listening_seconds_ = 0;
+    silent_speaking_seconds_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;

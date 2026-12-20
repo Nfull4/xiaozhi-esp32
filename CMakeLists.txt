@@ -11,3 +11,10 @@ idf_build_set_property(MINIMAL_BUILD ON)
 
 set(PROJECT_VER "2.6.0")
 project(xiaozhi)
+
+# The animated robot is decoded and scaled in software. Optimize only the graphics
+# library for speed; the rest of the firmware stays size-optimized.
+if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C)
+    idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+    target_compile_options(${lvgl_lib} PRIVATE -O2)
+endif()

@@ -164,6 +164,8 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
+    int listening_seconds_ = 0;         // Listening time since the last recognized sentence
+    int silent_speaking_seconds_ = 0;   // Speaking state without any audio left to play
     TaskHandle_t activation_task_handle_ = nullptr;
 
 
@@ -172,6 +174,7 @@ private:
     void HandleToggleChatEvent();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
+    void CheckConversationTimeout();
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();

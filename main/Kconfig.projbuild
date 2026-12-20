@@ -976,6 +976,16 @@ config JC4827W543_EXTERNAL_AMP
         what a stock unit uses. Enable this only if you drive an external I2S
         amplifier from the expansion headers instead.
 
+config LISTENING_TIMEOUT_SECONDS
+    int "End the conversation after this many seconds of unanswered listening (0 = off)"
+    range 0 600
+    default 0
+    help
+        Closes the audio channel when the device has been listening for this long
+        without the server recognizing speech. A recognized sentence restarts the
+        countdown, so a pending answer is not cut off. 0 keeps the default behavior
+        of leaving the timeout to the server.
+
 config USE_MULTILINE_CHAT_MESSAGE
     bool "Use multiline chat message display (default mode only)"
     depends on USE_DEFAULT_MESSAGE_STYLE

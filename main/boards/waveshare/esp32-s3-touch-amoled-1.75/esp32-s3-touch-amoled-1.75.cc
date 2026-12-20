@@ -15,11 +15,15 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
+
+#include <ssid_manager.h>
+#include <wifi_manager.h>
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
@@ -51,8 +55,9 @@ public:
         WriteReg(0x64, 0x02); // CV charger voltage setting to 4.1V
 
         WriteReg(0x61, 0x02); // set Main battery precharge current to 50mA
-        WriteReg(0x62, 0x08); // set Main battery charger current to 400mA ( 0x08-200mA, 0x09-300mA, 0x0A-400mA )
-        WriteReg(0x63, 0x01); // set Main battery term charge current to 25mA
+        WriteReg(0x62, 0x09); // set Main battery charger current to 300mA ( 0x08-200mA, 0x09-300mA, 0x0A-400mA )
+        // Bit 4 enables charge termination. Without it the cell is held at 4.1V forever.
+        WriteReg(0x63, 0x14); // stop charging once the current drops to 100mA
     }
 };
 
@@ -81,6 +86,9 @@ static const co5300_lcd_init_cmd_t vendor_specific_init[] = {
 
 // 在waveshare_amoled_1_75类之前添加新的显示类
 class CustomLcdDisplay : public SpiLcdDisplay {
+private:
+    const LvglImage* shown_emotion_ = nullptr;
+
 public:
     static void rounder_event_cb(lv_event_t* e) {
         lv_area_t* area = (lv_area_t* )lv_event_get_param(e);
@@ -159,8 +167,9 @@ public:
         lv_anim_set_var(&a, bottom_bar_);
         lv_anim_set_exec_cb(&a, [](void* o, int32_t v) { lv_obj_scroll_to_y((lv_obj_t*)o, v, LV_ANIM_OFF); });
         lv_anim_set_values(&a, 0, range);
-        lv_anim_set_delay(&a, 1200);
-        lv_anim_set_duration(&a, (uint32_t)(range * 1000 / 24 + 1));
+        // Sechs Zeilen sind sofort sichtbar: erst mitlesen lassen, dann im Sprechtempo schieben
+        lv_anim_set_delay(&a, 3000);
+        lv_anim_set_duration(&a, (uint32_t)(range * 1000 / 16 + 1));
         lv_anim_set_path_cb(&a, lv_anim_path_linear);
         lv_anim_start(&a);
     }
@@ -207,8 +216,26 @@ public:
     virtual void SetTheme(Theme* theme) override {
         SpiLcdDisplay::SetTheme(theme);
         DisplayLockGuard lock(this);
+        shown_emotion_ = nullptr;  // Das Theme kann andere Bilder mitbringen
         ApplyBubbleStyle();
         ApplyRoundLayout();
+    }
+
+    // Zustandswechsel setzen staendig dieselbe Emotion. Ohne diese Pruefung wird das GIF jedes
+    // Mal neu geoeffnet und der Roboter springt sichtbar auf das erste Bild zurueck.
+    virtual bool SetEmotion(const char* emotion) override {
+        DisplayLockGuard lock(this);
+        auto theme = static_cast<LvglTheme*>(current_theme_);
+        auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
+        const LvglImage* image =
+            collection != nullptr ? collection->GetEmojiImage(emotion) : nullptr;
+        const bool running = gif_controller_ == nullptr || gif_controller_->IsPlaying();
+        if (image != nullptr && image == shown_emotion_ && emotion_uses_image_ && running) {
+            return true;
+        }
+        const bool shown = SpiLcdDisplay::SetEmotion(emotion);
+        shown_emotion_ = (shown && emotion_uses_image_) ? image : nullptr;
+        return shown;
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {
@@ -273,6 +300,9 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
+    int last_discharging_ = -1;  // -1: noch nicht gelesen
+    esp_timer_handle_t offline_timer_ = nullptr;
+    int offline_checks_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -285,6 +315,52 @@ private:
         power_save_timer_->OnShutdownRequest([this](){ 
             pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(true);
+    }
+
+    // Zurueck ins bekannte WLAN (z. B. Handy-Hotspot), statt im Einrichtungsmodus zu bleiben
+    static void RetryKnownWifi() {
+        Application::GetInstance().Schedule([]() {
+            if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring ||
+                SsidManager::GetInstance().GetSsidList().empty()) {
+                return;
+            }
+            // Verlassen des Einrichtungsmodus startet die Verbindung von selbst
+            WifiManager::GetInstance().StopConfigAp();
+        });
+    }
+
+    // Laeuft alle 30 s. Ohne Netz: alle 2 Minuten neu verbinden (nach 10 Minuten seltener),
+    // im Akkubetrieb nach 10 Minuten ausschalten.
+    void CheckOffline() {
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) {
+            offline_checks_ = 0;
+            return;
+        }
+        wifi_sta_list_t clients = {};
+        if (WifiManager::GetInstance().IsConfigMode() &&
+            esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num > 0) {
+            offline_checks_ = 0;  // Jemand richtet gerade das WLAN ein
+            return;
+        }
+        ++offline_checks_;
+        if (offline_checks_ >= 20 && pmic_->IsDischarging()) {
+            ESP_LOGW(TAG, "No network for 10 minutes, powering off");
+            pmic_->PowerOff();
+        } else if (offline_checks_ % (offline_checks_ <= 20 ? 4 : 20) == 0) {
+            RetryKnownWifi();
+        }
+    }
+
+    void InitializeOfflineTimer() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->CheckOffline();
+        };
+        args.arg = this;
+        args.name = "offline_timer";
+        args.skip_unhandled_events = true;
+        ESP_ERROR_CHECK(esp_timer_create(&args, &offline_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(offline_timer_, 30 * 1000000ULL));
     }
 
     void InitializeCodecI2c() {
@@ -331,6 +407,11 @@ private:
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
+                return;
+            }
+            if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
+                offline_checks_ = 0;
+                RetryKnownWifi();
                 return;
             }
             app.ToggleChatState();
@@ -452,7 +533,8 @@ private:
             auto st = a.GetDeviceState();
             if (st == kDeviceStateListening || st == kDeviceStateSpeaking) {
                 a.EndConversation();
-            } else if (st != kDeviceStateConnecting) {
+            } else if (st == kDeviceStateIdle || st == kDeviceStateNotifying ||
+                       st == kDeviceStateActivating) {
                 a.ToggleChatState();
             }
         });
@@ -483,6 +565,7 @@ public:
         InitializeTouch();
         InitializeButtons();
         InitializeTools();
+        InitializeOfflineTimer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -511,13 +594,13 @@ public:
     }
 
     virtual bool GetBatteryLevel(int &level, bool &charging, bool &discharging) override {
-        static bool last_discharging = false;
         charging = pmic_->IsCharging();
         discharging = pmic_->IsDischarging();
-        if (discharging != last_discharging)
+        // Auch der erste Wert zaehlt, sonst schaltet sich das Geraet am Ladekabel ab
+        if (static_cast<int>(discharging) != last_discharging_)
         {
             power_save_timer_->SetEnabled(discharging);
-            last_discharging = discharging;
+            last_discharging_ = discharging;
         }
 
         level = pmic_->GetBatteryLevel();
