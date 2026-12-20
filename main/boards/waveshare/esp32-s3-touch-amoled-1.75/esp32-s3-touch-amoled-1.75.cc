@@ -305,6 +305,8 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
+    esp_lcd_panel_io_handle_t touch_io_ = nullptr;
+    TaskHandle_t touch_task_ = nullptr;
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
@@ -499,24 +501,96 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle));
         ESP_LOGI(TAG, "Initialize touch controller");
         ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, &tp));
-        const lvgl_port_touch_cfg_t touch_cfg = {
-            .disp = lv_display_get_default(),
-            .handle = tp,
-        };
-        lvgl_port_add_touch(&touch_cfg);
-        ESP_LOGI(TAG, "Touch panel initialized successfully");
 
-        // Antippen des Displays startet/beendet das Gespraech (wie der BOOT-Knopf)
-        DisplayLockGuard lock(display_);
-        lv_obj_t* overlay = lv_obj_create(lv_layer_top());
-        lv_obj_remove_style_all(overlay);
-        lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
-        lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_event_cb(overlay, [](lv_event_t* e) {
-            auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(lv_event_get_user_data(e));
-            self->OnScreenTap();
-        }, LV_EVENT_CLICKED, this);
+        // Reading the chip information leaves the controller in command mode; a reset returns
+        // it to normal reporting.
+        touch_io_ = tp_io_handle;
+        ResetTouch();
+
+        // NACKs are expected while the controller sleeps and are handled in ReadTouch()
+        esp_log_level_set("i2c.master", ESP_LOG_NONE);
+        xTaskCreate(
+            [](void* arg) {
+                static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->TouchTask();
+            },
+            "touch", 4096, this, 3, &touch_task_);
+        gpio_install_isr_service(0);  // May already be installed by a button
+        gpio_set_intr_type(PIN_NUM_TOUCH_INT, GPIO_INTR_ANYEDGE);
+        gpio_isr_handler_add(
+            PIN_NUM_TOUCH_INT,
+            [](void* arg) {
+                BaseType_t woken = pdFALSE;
+                vTaskNotifyGiveFromISR(static_cast<TaskHandle_t>(arg), &woken);
+                portYIELD_FROM_ISR(woken);
+            },
+            touch_task_);
+        gpio_intr_enable(PIN_NUM_TOUCH_INT);
+        ESP_LOGI(TAG, "Touch panel initialized successfully");
+    }
+
+    static void ResetTouch() {
+        gpio_set_level(PIN_NUM_TOUCH_RST, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(PIN_NUM_TOUCH_RST, 1);
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+
+    enum class TouchRead { kFailed, kNoTouch, kTouched };
+
+    // The vendor driver never acknowledges a report, so the controller keeps the old one and
+    // finger releases get lost. Read and acknowledge the report directly instead.
+    TouchRead ReadTouch() {
+        const uint8_t reg_low = 0x00;
+        uint8_t data[10] = {};
+        if (esp_lcd_panel_io_tx_param(touch_io_, 0xD0, &reg_low, 1) != ESP_OK) {
+            return TouchRead::kFailed;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+        if (esp_lcd_panel_io_rx_param(touch_io_, -1, data, sizeof(data)) != ESP_OK) {
+            return TouchRead::kFailed;
+        }
+        const uint8_t ack[] = {0x00, 0xAB};
+        esp_lcd_panel_io_tx_param(touch_io_, 0xD0, ack, sizeof(ack));
+        const bool valid = data[6] == 0xAB && data[0] != 0xAB;
+        const bool touched = valid && (data[5] & 0x7F) > 0 && (data[0] & 0x0F) == 0x06;
+        return touched ? TouchRead::kTouched : TouchRead::kNoTouch;
+    }
+
+    void TouchTask() {
+        constexpr int64_t kReleaseMs = 120;
+        constexpr int kMaxFailures = 40;
+        bool pressed = false;
+        int64_t last_touch_ms = 0;
+        int failures = 0;
+        while (true) {
+            // The interrupt gives a fast reaction. Polling keeps taps working without it.
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(pressed ? 30 : 100));
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            switch (ReadTouch()) {
+                case TouchRead::kTouched:
+                    failures = 0;
+                    last_touch_ms = now_ms;
+                    if (!pressed) {
+                        pressed = true;
+                        ESP_LOGI(TAG, "Screen tapped");
+                        OnScreenTap();
+                    }
+                    break;
+                case TouchRead::kNoTouch:
+                    failures = 0;
+                    break;
+                case TouchRead::kFailed:
+                    if (++failures >= kMaxFailures) {
+                        ESP_LOGW(TAG, "Touch controller does not answer, resetting it");
+                        failures = 0;
+                        ResetTouch();
+                    }
+                    break;
+            }
+            if (pressed && now_ms - last_touch_ms > kReleaseMs) {
+                pressed = false;
+            }
+        }
     }
 
     void OnScreenTap() {
@@ -525,15 +599,13 @@ private:
             return;
         }
         last_tap_ms_ = now_ms;
-        if (power_save_timer_ != nullptr) {
-            power_save_timer_->WakeUp();
-        }
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() == kDeviceStateStarting) {
             return;
         }
         // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
-        app.Schedule([]() {
+        app.Schedule([this]() {
+            power_save_timer_->WakeUp();
             auto& a = Application::GetInstance();
             auto st = a.GetDeviceState();
             if (st == kDeviceStateListening || st == kDeviceStateSpeaking) {
