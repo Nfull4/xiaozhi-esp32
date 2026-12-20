@@ -37,6 +37,7 @@ set(SOURCES "audio/audio_codec.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
             "system_info.cc"
+            "crash_log.cc"
             "application.cc"
             "ota.cc"
             "boards/common/portal_settings.cc"
@@ -1244,6 +1245,11 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+if(CONFIG_IDF_TARGET_ESP32S3)
+    # Lets crash_log.cc note the backtrace before the regular panic output
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+endif()
 
 if(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C)
     # GIF decoding runs on every animation frame

@@ -1,4 +1,5 @@
 #include "board.h"
+#include "crash_log.h"
 #include "assets/lang_config.h"
 #include "display/display.h"
 #include "settings.h"
@@ -133,6 +134,7 @@ std::string Board::GetSystemInfoJson() {
         }
     */
     std::string json = R"({"version":2,"language":")" + std::string(Lang::CODE) + R"(",)";
+    json += CrashLog::GetJsonFields() + ",";
     json += R"("flash_size":)" + std::to_string(SystemInfo::GetFlashSize()) + R"(,)";
     json += R"("minimum_free_heap_size":")" + std::to_string(SystemInfo::GetMinimumFreeHeapSize()) +
             R"(",)";

@@ -120,6 +120,7 @@ jobs:
           name: xiaozhi-1.75c-deutsch
           path: |
             **/merged-binary.bin
+            build*/xiaozhi.elf
             !managed_components/**
             releases/*.zip
           if-no-files-found: error
