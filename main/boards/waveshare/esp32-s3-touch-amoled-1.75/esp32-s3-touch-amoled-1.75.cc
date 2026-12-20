@@ -195,6 +195,13 @@ public:
         DisplayLockGuard lock(this);
         ApplyBubbleStyle();
         ApplyRoundLayout();
+        // Roboter kleiner und etwas nach oben, damit Status oben und Sprechblase unten frei bleiben
+        if (emoji_image_ != nullptr) {
+            lv_image_set_scale(emoji_image_, 170);
+        }
+        if (emoji_box_ != nullptr) {
+            lv_obj_set_style_translate_y(emoji_box_, -22, 0);
+        }
         // Akku-Anzeige rechts neben dem Roboter, gross und im sichtbaren Bereich
         if (battery_label_ != nullptr) {
             lv_obj_set_parent(battery_label_, lv_screen_active());
