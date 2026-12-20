@@ -675,7 +675,7 @@ private:
 
     void LoadOrientationSettings() {
         Settings settings("display", false);
-        orient_mode_ = std::clamp(settings.GetInt("orient_mode", BooOrientation::kOff), 0, 2);
+        orient_mode_ = std::clamp<int>(settings.GetInt("orient_mode", BooOrientation::kOff), 0, 2);
         orient_offset_ = BooOrientation::Wrap360(settings.GetInt("orient_offset", 0));
         orient_direction_ = settings.GetInt("orient_dir", 1) < 0 ? -1 : 1;
     }
