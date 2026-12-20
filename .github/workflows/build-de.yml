@@ -92,35 +92,12 @@ jobs:
           print("Chinesische Display-Texte:", bool(cn))
           PY
 
-      - name: App-Teil im Branch firmware-out ablegen
+      - name: Absturzstelle aufloesen
         run: |
+          . $HOME/esp-idf/export.sh
+          ELF=$(find . -name xiaozhi.elf | head -1)
+          mkdir -p /tmp/d
+          xtensa-esp32s3-elf-addr2line -pfiaC -e "$ELF" 0x4038429b 0x4038573e 0x40385749 0x4038577d 0x42009c1d 0x42015e26 0x42026630 0x4202b638 0x4202cd95 0x4202cda6 0x4202d233 0x4202d676  > /tmp/d/adressen.txt
           BIN=$(find . -name merged-binary.bin -not -path "./managed_components/*" | head -1)
-          mkdir -p /tmp/fwout
-          BIN="$BIN" python3 - <<'PY'
-          import os, hashlib
-          d = open(os.environ["BIN"], "rb").read()
-          app = d[0x20000:0x410000].rstrip(b"\xff")
-          app += b"\xff" * ((-len(app)) % 4096)
-          open("/tmp/fwout/app.bin", "wb").write(app)
-          open("/tmp/fwout/app.sha256", "w").write(hashlib.sha256(app).hexdigest() + "\n")
-          PY
-          git config user.name "github-actions"
-          git config user.email "actions@users.noreply.github.com"
-          git checkout --orphan firmware-out-tmp
-          git rm -rf --quiet . || true
-          cp /tmp/fwout/app.bin /tmp/fwout/app.sha256 .
-          echo "${{ github.sha }}" > commit.txt
-          git add app.bin app.sha256 commit.txt
-          git commit --quiet -m "Firmware ${{ github.sha }}"
-          git push --force origin HEAD:firmware-out
-
-      - name: Firmware als Download bereitstellen
-        uses: actions/upload-artifact@v4
-        with:
-          name: xiaozhi-1.75c-deutsch
-          path: |
-            **/merged-binary.bin
-            build*/xiaozhi.elf
-            !managed_components/**
-            releases/*.zip
-          if-no-files-found: error
+          BIN="$BIN" python3 -c 'import os,hashlib; d=open(os.environ["BIN"],"rb").read()[0x20000:0x410000].rstrip(b"\xff"); d+=b"\xff"*((-len(d))%4096); print("app", hashlib.sha256(d).hexdigest(), len(d))' >> /tmp/d/adressen.txt
+          cat /tmp/d/adressen.txt
