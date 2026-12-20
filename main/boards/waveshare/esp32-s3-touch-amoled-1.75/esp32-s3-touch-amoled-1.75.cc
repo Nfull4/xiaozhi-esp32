@@ -13,6 +13,7 @@
 #include "i2c_device.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_lcd_panel_vendor.h>
 #include <driver/i2c_master.h>
 #include <driver/spi_master.h>
@@ -118,6 +119,21 @@ public:
         DisplayLockGuard lock(this);
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES*  0.1, 0);
         lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES*  0.1, 0);
+        // Rundes Display: Die obere Leiste (WLAN, Stumm) liegt sonst in den abgeschnittenen Ecken
+        if (top_bar_ != nullptr) {
+            lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 0.22, 0);
+            lv_obj_set_style_pad_right(top_bar_, LV_HOR_RES * 0.22, 0);
+            lv_obj_set_style_pad_top(top_bar_, 18, 0);
+        }
+        // Akku-Anzeige rechts neben dem Roboter, gross und im sichtbaren Bereich
+        if (battery_label_ != nullptr) {
+            lv_obj_set_parent(battery_label_, lv_screen_active());
+            lv_obj_set_style_margin_left(battery_label_, 0, 0);
+            lv_obj_set_style_transform_pivot_x(battery_label_, LV_PCT(50), 0);
+            lv_obj_set_style_transform_pivot_y(battery_label_, LV_PCT(50), 0);
+            lv_obj_set_style_transform_scale(battery_label_, 384, 0);
+            lv_obj_align(battery_label_, LV_ALIGN_RIGHT_MID, -42, 0);
+        }
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     }
 };
@@ -150,6 +166,7 @@ private:
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
+    int64_t last_tap_ms_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -296,6 +313,34 @@ private:
         };
         lvgl_port_add_touch(&touch_cfg);
         ESP_LOGI(TAG, "Touch panel initialized successfully");
+
+        // Antippen des Displays startet/beendet das Gespraech (wie der BOOT-Knopf)
+        DisplayLockGuard lock(display_);
+        lv_obj_t* overlay = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(overlay);
+        lv_obj_set_size(overlay, LV_PCT(100), LV_PCT(100));
+        lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(overlay, [](lv_event_t* e) {
+            auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(lv_event_get_user_data(e));
+            self->OnScreenTap();
+        }, LV_EVENT_CLICKED, this);
+    }
+
+    void OnScreenTap() {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (now_ms - last_tap_ms_ < 800) {
+            return;
+        }
+        last_tap_ms_ = now_ms;
+        if (power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateStarting) {
+            return;
+        }
+        app.Schedule([]() { Application::GetInstance().ToggleChatState(); });
     }
 
     // 初始化工具
