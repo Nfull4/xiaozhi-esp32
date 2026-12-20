@@ -142,6 +142,29 @@ public:
         }
     }
 
+    // Lange Antworten laufen in der Sprechblase von selbst nach oben, passend zum Sprechtempo
+    void StartBubbleScroll() {
+        if (bottom_bar_ == nullptr || chat_message_label_ == nullptr) {
+            return;
+        }
+        lv_anim_delete(bottom_bar_, nullptr);
+        lv_obj_scroll_to_y(bottom_bar_, 0, LV_ANIM_OFF);
+        lv_obj_update_layout(bottom_bar_);
+        int32_t range = lv_obj_get_scroll_bottom(bottom_bar_);
+        if (range <= 4) {
+            return;
+        }
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, bottom_bar_);
+        lv_anim_set_exec_cb(&a, [](void* o, int32_t v) { lv_obj_scroll_to_y((lv_obj_t*)o, v, LV_ANIM_OFF); });
+        lv_anim_set_values(&a, 0, range);
+        lv_anim_set_delay(&a, 1200);
+        lv_anim_set_duration(&a, (uint32_t)(range * 1000 / 24 + 1));
+        lv_anim_set_path_cb(&a, lv_anim_path_linear);
+        lv_anim_start(&a);
+    }
+
     void ApplyRoundLayout() {
         // Obere Leiste: nur WLAN- und Stumm-Symbol, schmal und mittig (Ecken sind abgeschnitten)
         if (top_bar_ != nullptr) {
@@ -186,6 +209,12 @@ public:
         DisplayLockGuard lock(this);
         ApplyBubbleStyle();
         ApplyRoundLayout();
+    }
+
+    virtual void SetChatMessage(const char* role, const char* content) override {
+        SpiLcdDisplay::SetChatMessage(role, content);
+        DisplayLockGuard lock(this);
+        StartBubbleScroll();
     }
 
     virtual void SetupUI() override {
