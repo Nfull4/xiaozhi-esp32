@@ -99,7 +99,7 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
 
 SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                              int width, int height, int offset_x, int offset_y, bool mirror_x,
-                             bool mirror_y, bool swap_xy)
+                             bool mirror_y, bool swap_xy, bool sw_rotate)
     : LcdDisplay(panel_io, panel, width, height) {
     // draw white
     std::vector<uint16_t> buffer(width_, 0xFFFF);
@@ -194,7 +194,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
             {
                 .buff_dma = 1,
                 .buff_spiram = 0,
-                .sw_rotate = 0,
+                // Lets a board turn the picture at run time without touching the panel settings
+                .sw_rotate = sw_rotate ? 1u : 0u,
                 .swap_bytes = 1,
                 .full_refresh = 0,
                 .direct_mode = 0,

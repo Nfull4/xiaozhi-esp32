@@ -9,7 +9,10 @@
 namespace BooRemote {
 // wake_up is called on the main task before a setting changes, extra_status returns additional
 // JSON members for the status answer
-void Start(std::function<void()> wake_up, std::function<std::string()> extra_status);
+// orientation(mode or -1, direction or 0, calibrate) runs on the main task as well
+void Start(std::function<void()> wake_up,
+           std::function<void(int, int, bool)> orientation,
+           std::function<std::string()> extra_status);
 }  // namespace BooRemote
 
 #endif  // BOO_REMOTE_H

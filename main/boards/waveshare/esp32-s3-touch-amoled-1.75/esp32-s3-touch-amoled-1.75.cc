@@ -21,6 +21,7 @@
 #include <atomic>
 #include <iterator>
 #include <driver/i2c_master.h>
+#include "boo_orientation.h"
 #include "boo_remote.h"
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
@@ -173,7 +174,7 @@ public:
                      bool mirror_y,
                      bool swap_xy)
         : SpiLcdDisplay(io_handle, panel_handle,
-                        width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy) {
+                        width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy, true) {
         // Note: UI customization should be done in SetupUI(), not in constructor
         // to ensure lvgl objects are created before accessing them
     }
@@ -295,6 +296,22 @@ public:
         return shown;
     }
 
+    // display_ccw: whole picture in quarter steps; extra_ccw: robot only, -45, 0 or 45 degrees
+    void SetOrientation(int display_ccw, int extra_ccw) {
+        DisplayLockGuard lock(this);
+        static constexpr lv_display_rotation_t kRotations[] = {
+            LV_DISPLAY_ROTATION_0, LV_DISPLAY_ROTATION_90, LV_DISPLAY_ROTATION_180,
+            LV_DISPLAY_ROTATION_270};
+        const lv_display_rotation_t rotation = kRotations[(display_ccw / 90) & 3];
+        if (lv_display_get_rotation(display_) != rotation) {
+            lv_display_set_rotation(display_, rotation);
+        }
+        if (emoji_image_ != nullptr) {
+            // LVGL turns images clockwise for positive values, in tenths of a degree
+            lv_image_set_rotation(emoji_image_, -extra_ccw * 10);
+        }
+    }
+
     virtual void SetChatMessage(const char* role, const char* content) override {
         SpiLcdDisplay::SetChatMessage(role, content);
         DisplayLockGuard lock(this);
@@ -314,6 +331,8 @@ public:
         }
         if (emoji_box_ != nullptr) {
             lv_obj_set_style_translate_y(emoji_box_, -22, 0);
+            // A turned robot is wider than its box
+            lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
         }
         // Akku-Anzeige rechts neben dem Roboter, gross und im sichtbaren Bereich
         if (battery_label_ != nullptr) {
@@ -362,6 +381,14 @@ private:
     std::atomic<uint32_t> touch_taps_ = 0;
     std::atomic<uint32_t> touch_failures_ = 0;
     TaskHandle_t touch_task_ = nullptr;
+    // Orientation from the QMI8658 motion sensor
+    i2c_master_dev_handle_t imu_device_ = nullptr;
+    std::atomic<int> orient_mode_ = BooOrientation::kOff;
+    std::atomic<int> orient_offset_ = 0;
+    std::atomic<int> orient_direction_ = 1;
+    std::atomic<int> orient_raw_ = -1;   // last measured angle, -1 while lying flat or unknown
+    std::atomic<int> orient_shown_ = 0;  // what the display and robot show together
+    std::atomic<bool> orient_recheck_ = false;
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
@@ -601,6 +628,119 @@ private:
         return touched ? TouchRead::kTouched : TouchRead::kNoTouch;
     }
 
+    bool InitializeImu() {
+        for (uint8_t address : {uint8_t{0x6B}, uint8_t{0x6A}}) {
+            if (i2c_master_probe(i2c_bus_, address, 20) != ESP_OK) {
+                continue;
+            }
+            i2c_device_config_t config = {};
+            config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+            config.device_address = address;
+            config.scl_speed_hz = 400 * 1000;
+            if (i2c_master_bus_add_device(i2c_bus_, &config, &imu_device_) != ESP_OK) {
+                return false;
+            }
+            uint8_t reg = 0x00;
+            uint8_t id = 0;
+            if (i2c_master_transmit_receive(imu_device_, &reg, 1, &id, 1, 20) != ESP_OK || id != 0x05) {
+                i2c_master_bus_rm_device(imu_device_);
+                imu_device_ = nullptr;
+                continue;
+            }
+            // Register auto-increment, little endian; accelerometer +/-2 g at 31 Hz; enable it
+            static const uint8_t kSetup[][2] = {{0x02, 0x40}, {0x03, 0x07}, {0x08, 0x01}};
+            for (const auto& cmd : kSetup) {
+                if (i2c_master_transmit(imu_device_, cmd, 2, 20) != ESP_OK) {
+                    return false;
+                }
+            }
+            ESP_LOGI(TAG, "Motion sensor QMI8658 at 0x%02X", address);
+            return true;
+        }
+        ESP_LOGW(TAG, "No motion sensor found, the display stays as it is");
+        return false;
+    }
+
+    bool ReadAccel(int& x, int& y) {
+        const uint8_t reg = 0x35;
+        uint8_t data[6] = {};
+        if (i2c_master_transmit_receive(imu_device_, &reg, 1, data, sizeof(data), 20) != ESP_OK) {
+            return false;
+        }
+        // +/-2 g: 16384 counts per g, converted to mg
+        x = static_cast<int16_t>(data[0] | (data[1] << 8)) * 1000 / 16384;
+        y = static_cast<int16_t>(data[2] | (data[3] << 8)) * 1000 / 16384;
+        return true;
+    }
+
+    void LoadOrientationSettings() {
+        Settings settings("display", false);
+        orient_mode_ = std::clamp(settings.GetInt("orient_mode", BooOrientation::kOff), 0, 2);
+        orient_offset_ = BooOrientation::Wrap360(settings.GetInt("orient_offset", 0));
+        orient_direction_ = settings.GetInt("orient_dir", 1) < 0 ? -1 : 1;
+    }
+
+    // Called on the main task by the phone app
+    void ChangeOrientation(int mode, int direction, bool calibrate) {
+        Settings settings("display", true);
+        if (mode >= 0) {
+            orient_mode_ = mode;
+            settings.SetInt("orient_mode", mode);
+        }
+        if (direction != 0) {
+            orient_direction_ = direction;
+            settings.SetInt("orient_dir", direction);
+        }
+        if (calibrate && orient_raw_ >= 0) {
+            orient_offset_ = orient_raw_.load();
+            settings.SetInt("orient_offset", orient_offset_);
+        }
+        orient_recheck_ = true;
+    }
+
+    void OrientationTask() {
+        BooOrientation::Tracker tracker;
+        int failures = 0;
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            const int mode = orient_mode_;
+            const bool recheck = orient_recheck_.exchange(false);
+            if (recheck) {
+                tracker = BooOrientation::Tracker();
+            }
+            int tilt = -1;
+            int x = 0;
+            int y = 0;
+            if (ReadAccel(x, y)) {
+                failures = 0;
+                tilt = BooOrientation::TiltFromAccel(x, y, orient_offset_, orient_direction_);
+                orient_raw_ = tilt < 0 ? -1 : BooOrientation::RawFromAccel(x, y);
+            } else if (++failures == 50) {
+                ESP_LOGW(TAG, "Motion sensor does not answer");
+            }
+            if (!tracker.Update(tilt, mode) && !recheck) {
+                continue;
+            }
+            const auto shown = tracker.Split();
+            orient_shown_ = tracker.target();
+            Application::GetInstance().Schedule([this, shown]() {
+                display_->SetOrientation(shown.display, shown.extra);
+            });
+        }
+    }
+
+    void InitializeOrientation() {
+        LoadOrientationSettings();
+        if (!InitializeImu()) {
+            return;
+        }
+        xTaskCreate(
+            [](void* arg) {
+                static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->OrientationTask();
+            },
+            "orientation", 3072, this, 1, nullptr);
+    }
+
     void TouchTask() {
         constexpr int64_t kReleaseMs = 120;
         constexpr int kMaxFailures = 40;
@@ -694,7 +834,11 @@ public:
 
     virtual void StartNetwork() override {
         WifiBoard::StartNetwork();
+        InitializeOrientation();
         BooRemote::Start([this]() { power_save_timer_->WakeUp(); },
+                         [this](int mode, int direction, bool calibrate) {
+                             ChangeOrientation(mode, direction, calibrate);
+                         },
                          [this]() {
                              return "\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
@@ -703,7 +847,12 @@ public:
                                     ",\"power\":{\"battery\":" + (pmic_->HasBattery() ? "true" : "false") +
                                     ",\"usb\":" + (pmic_->HasUsbPower() ? "true" : "false") +
                                     ",\"mv\":" + std::to_string(pmic_->GetBatteryMillivolts()) +
-                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) + "}";
+                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) + "}" +
+                                    ",\"orientation\":{\"sensor\":" + (imu_device_ != nullptr ? "true" : "false") +
+                                    ",\"mode\":" + std::to_string(orient_mode_) +
+                                    ",\"direction\":" + std::to_string(orient_direction_) +
+                                    ",\"tilt\":" + std::to_string(orient_raw_ < 0 ? -1 : BooOrientation::Wrap360(orient_direction_ * (orient_raw_ - orient_offset_))) +
+                                    ",\"shown\":" + std::to_string(orient_shown_) + "}";
                          });
     }
 
