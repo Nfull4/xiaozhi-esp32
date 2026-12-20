@@ -20,7 +20,8 @@ Axp2101::Axp2101(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_
 }
 
 int Axp2101::GetBatteryCurrentDirection() {
-    return (ReadReg(0x01) & 0b01100000) >> 5;
+    TryReadReg(0x01, status_);
+    return (status_ & 0b01100000) >> 5;
 }
 
 bool Axp2101::IsCharging() {
@@ -32,20 +33,24 @@ bool Axp2101::IsDischarging() {
 }
 
 bool Axp2101::IsChargingDone() {
-    uint8_t value = ReadReg(0x01);
-    return (value & 0b00000111) == 0b00000100;
+    TryReadReg(0x01, status_);
+    return (status_ & 0b00000111) == 0b00000100;
 }
 
 int Axp2101::GetBatteryLevel() {
-    return ReadReg(0xA4);
+    TryReadReg(0xA4, battery_level_);
+    return battery_level_;
 }
 
 bool Axp2101::GetTemperature(float& celsius) {
     // Register 0xA5 is not a temperature. The die temperature is a 14-bit value in 0x3C/0x3D,
     // and the high six bits must be read before the low eight (datasheet V1.0 sections 6.10
     // and 6.13.2.38-39). Bits 7:6 of the high byte are undocumented, so they are masked off.
-    uint16_t high = ReadReg(0x3C);
-    uint16_t low = ReadReg(0x3D);
+    uint8_t high = 0;
+    uint8_t low = 0;
+    if (!TryReadReg(0x3C, high) || !TryReadReg(0x3D, low)) {
+        return false;
+    }
     uint16_t raw = (uint16_t)(((high & 0x3F) << 8) | low);
 
     // The conversion to Celsius is NOT in the datasheet - it is vendor convention, written

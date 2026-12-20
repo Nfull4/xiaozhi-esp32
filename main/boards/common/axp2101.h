@@ -17,6 +17,10 @@ public:
 
 private:
     int GetBatteryCurrentDirection();
+
+    // Last good readings, kept when the chip does not answer for a moment
+    uint8_t status_ = 0;
+    uint8_t battery_level_ = 100;
 };
 
 #endif

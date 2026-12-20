@@ -18,6 +18,7 @@
 #include <esp_wifi.h>
 #include <esp_lcd_panel_vendor.h>
 #include <algorithm>
+#include <atomic>
 #include <driver/i2c_master.h>
 #include "boo_remote.h"
 #include <driver/spi_master.h>
@@ -27,7 +28,6 @@
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
-#include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
 
@@ -307,7 +307,10 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
-    esp_lcd_panel_io_handle_t touch_io_ = nullptr;
+    i2c_master_dev_handle_t touch_device_ = nullptr;
+    std::atomic<uint32_t> touch_interrupts_ = 0;
+    std::atomic<uint32_t> touch_taps_ = 0;
+    std::atomic<uint32_t> touch_failures_ = 0;
     TaskHandle_t touch_task_ = nullptr;
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
@@ -481,37 +484,24 @@ private:
     }
 
     void InitializeTouch() {
-        esp_lcd_touch_handle_t tp;
-        esp_lcd_touch_config_t tp_cfg = {
-            .x_max = DISPLAY_WIDTH - 1,
-            .y_max = DISPLAY_HEIGHT - 1,
-            .rst_gpio_num = PIN_NUM_TOUCH_RST,
-            .int_gpio_num = PIN_NUM_TOUCH_INT,
-            .levels = {
-                .reset = 0,
-                .interrupt = 0,
-            },
-            .flags = {
-                .swap_xy = 0,
-                .mirror_x = 1,
-                .mirror_y = 1,
-            },
-        };
-        esp_lcd_panel_io_handle_t tp_io_handle = NULL;
-        esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
-        tp_io_config.scl_speed_hz = 400*  1000;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle));
-        ESP_LOGI(TAG, "Initialize touch controller");
-        ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, &tp));
-
-        // Reading the chip information leaves the controller in command mode; a reset returns
-        // it to normal reporting.
-        touch_io_ = tp_io_handle;
+        gpio_config_t int_config = {};
+        int_config.pin_bit_mask = BIT64(PIN_NUM_TOUCH_INT);
+        int_config.mode = GPIO_MODE_INPUT;
+        ESP_ERROR_CHECK(gpio_config(&int_config));
+        gpio_config_t rst_config = {};
+        rst_config.pin_bit_mask = BIT64(PIN_NUM_TOUCH_RST);
+        rst_config.mode = GPIO_MODE_OUTPUT;
+        ESP_ERROR_CHECK(gpio_config(&rst_config));
         ResetTouch();
+
+        i2c_device_config_t device_config = {};
+        device_config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        device_config.device_address = 0x5A;  // CST9217
+        device_config.scl_speed_hz = 400 * 1000;
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(i2c_bus_, &device_config, &touch_device_));
 
         // NACKs are expected while the controller sleeps and are handled in ReadTouch()
         esp_log_level_set("i2c.master", ESP_LOG_NONE);
-        esp_log_level_set("lcd_panel.io.i2c", ESP_LOG_NONE);
         xTaskCreate(
             [](void* arg) {
                 static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->TouchTask();
@@ -541,19 +531,21 @@ private:
     enum class TouchRead { kFailed, kNoTouch, kTouched };
 
     // The vendor driver never acknowledges a report, so the controller keeps the old one and
-    // finger releases get lost. Read and acknowledge the report directly instead.
+    // finger releases get lost. It also waits without a time limit, which blocks the battery and
+    // audio chips on the same bus. Read and acknowledge the report directly instead.
     TouchRead ReadTouch() {
-        const uint8_t reg_low = 0x00;
+        constexpr int kTimeoutMs = 20;
+        const uint8_t reg[] = {0xD0, 0x00};
         uint8_t data[10] = {};
-        if (esp_lcd_panel_io_tx_param(touch_io_, 0xD0, &reg_low, 1) != ESP_OK) {
+        if (i2c_master_transmit(touch_device_, reg, sizeof(reg), kTimeoutMs) != ESP_OK) {
             return TouchRead::kFailed;
         }
         vTaskDelay(pdMS_TO_TICKS(2));
-        if (esp_lcd_panel_io_rx_param(touch_io_, -1, data, sizeof(data)) != ESP_OK) {
+        if (i2c_master_receive(touch_device_, data, sizeof(data), kTimeoutMs) != ESP_OK) {
             return TouchRead::kFailed;
         }
-        const uint8_t ack[] = {0x00, 0xAB};
-        esp_lcd_panel_io_tx_param(touch_io_, 0xD0, ack, sizeof(ack));
+        const uint8_t ack[] = {0xD0, 0x00, 0xAB};
+        i2c_master_transmit(touch_device_, ack, sizeof(ack), kTimeoutMs);
         const bool valid = data[6] == 0xAB && data[0] != 0xAB;
         const bool touched = valid && (data[5] & 0x7F) > 0 && (data[0] & 0x0F) == 0x06;
         return touched ? TouchRead::kTouched : TouchRead::kNoTouch;
@@ -567,7 +559,7 @@ private:
         int failures = 0;
         while (true) {
             // The interrupt gives a fast reaction. Polling keeps taps working without it.
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(pressed ? 30 : 100));
+            touch_interrupts_ += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(pressed ? 30 : 150));
             const int64_t now_ms = esp_timer_get_time() / 1000;
             switch (ReadTouch()) {
                 case TouchRead::kTouched:
@@ -576,6 +568,7 @@ private:
                     if (!pressed) {
                         pressed = true;
                         ESP_LOGI(TAG, "Screen tapped");
+                        ++touch_taps_;
                         OnScreenTap();
                     }
                     break;
@@ -583,6 +576,7 @@ private:
                     failures = 0;
                     break;
                 case TouchRead::kFailed:
+                    ++touch_failures_;
                     if (++failures >= kMaxFailures) {
                         ESP_LOGW(TAG, "Touch controller does not answer, resetting it");
                         failures = 0;
@@ -650,7 +644,13 @@ public:
 
     virtual void StartNetwork() override {
         WifiBoard::StartNetwork();
-        BooRemote::Start([this]() { power_save_timer_->WakeUp(); });
+        BooRemote::Start([this]() { power_save_timer_->WakeUp(); },
+                         [this]() {
+                             return "\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                                    ",\"taps\":" + std::to_string(touch_taps_) +
+                                    ",\"failures\":" + std::to_string(touch_failures_) +
+                                    "},\"i2c_failures\":" + std::to_string(I2cDevice::failures());
+                         });
     }
 
     virtual AudioCodec* GetAudioCodec() override {

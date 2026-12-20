@@ -104,13 +104,15 @@ jobs:
           open("/tmp/fwout/app.bin", "wb").write(app)
           open("/tmp/fwout/app.sha256", "w").write(hashlib.sha256(app).hexdigest() + "\n")
           PY
+          . $HOME/esp-idf/export.sh > /dev/null
+          xtensa-esp32s3-elf-nm -nC "$(find . -name xiaozhi.elf | head -1)" | grep -E "^(403|42)" | gzip > /tmp/fwout/symbole.txt.gz
           git config user.name "github-actions"
           git config user.email "actions@users.noreply.github.com"
           git checkout --orphan firmware-out-tmp
           git rm -rf --quiet . || true
-          cp /tmp/fwout/app.bin /tmp/fwout/app.sha256 .
+          cp /tmp/fwout/app.bin /tmp/fwout/app.sha256 /tmp/fwout/symbole.txt.gz .
           echo "${{ github.sha }}" > commit.txt
-          git add app.bin app.sha256 commit.txt
+          git add app.bin app.sha256 symbole.txt.gz commit.txt
           git commit --quiet -m "Firmware ${{ github.sha }}"
           git push --force origin HEAD:firmware-out
 

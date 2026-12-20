@@ -11,21 +11,23 @@
 namespace {
 constexpr int kMaxAttempts = 5;
 
+}  // namespace
+
 // A single disturbed transfer on a shared bus must not restart the device
 template <typename Transfer>
-esp_err_t Retry(Transfer transfer) {
+esp_err_t I2cDevice::Retry(Transfer transfer) {
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
         err = transfer();
         if (err == ESP_OK) {
             break;
         }
+        ++failures_;
         ESP_LOGW(TAG, "I2C transfer failed (%s), attempt %d", esp_err_to_name(err), attempt + 1);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     return err;
 }
-}  // namespace
 
 I2cDevice::I2cDevice(i2c_master_bus_handle_t i2c_bus, uint8_t addr)
     : i2c_bus_(i2c_bus), device_address_(addr) {
@@ -63,6 +65,16 @@ uint8_t I2cDevice::ReadReg(uint8_t reg) {
     uint8_t buffer[1];
     ESP_ERROR_CHECK(Retry([&] { return i2c_master_transmit_receive(i2c_device_, &reg, 1, buffer, 1, 100); }));
     return buffer[0];
+}
+
+bool I2cDevice::TryReadReg(uint8_t reg, uint8_t& value) {
+    uint8_t buffer = 0;
+    if (Retry([&] { return i2c_master_transmit_receive(i2c_device_, &reg, 1, &buffer, 1, 50); }) !=
+        ESP_OK) {
+        return false;
+    }
+    value = buffer;
+    return true;
 }
 
 void I2cDevice::ReadRegs(uint8_t reg, uint8_t* buffer, size_t length) {

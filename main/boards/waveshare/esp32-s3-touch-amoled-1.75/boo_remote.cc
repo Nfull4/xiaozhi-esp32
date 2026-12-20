@@ -10,6 +10,7 @@
 #include <esp_app_desc.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include <algorithm>
 #include <cstring>
@@ -23,6 +24,7 @@ constexpr int kPort = 8090;
 constexpr int kMaxBody = 512;
 
 std::function<void()> wake_up_;
+std::function<std::string()> extra_status_;
 
 bool IsAuthorized(httpd_req_t* req) {
     char sent[80] = {};
@@ -58,6 +60,8 @@ esp_err_t HandleStatus(httpd_req_t* req) {
         // The display reports the dimmed value while it rests, the app needs the chosen one
         Settings display("display", false);
         json += ",\"brightness_set\":" + std::to_string(display.GetInt("brightness", 75));
+        json += ",\"uptime_s\":" + std::to_string(esp_timer_get_time() / 1000000) +
+                (extra_status_ ? "," + extra_status_() : std::string());
         json += ",\"dim_min\":" + std::to_string(settings.GetInt("sleep_dim_min", -1)) +
                 ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
                 ",\"version\":\"" + version + "\"}";
@@ -148,12 +152,13 @@ esp_err_t HandleSet(httpd_req_t* req) {
 }
 }  // namespace
 
-void BooRemote::Start(std::function<void()> wake_up) {
+void BooRemote::Start(std::function<void()> wake_up, std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     if (server != nullptr) {
         return;
     }
     wake_up_ = std::move(wake_up);
+    extra_status_ = std::move(extra_status);
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = kPort;
     config.ctrl_port = 32790;  // The Wi-Fi setup page uses the default one
