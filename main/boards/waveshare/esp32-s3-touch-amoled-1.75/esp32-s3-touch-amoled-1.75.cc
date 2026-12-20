@@ -11,6 +11,7 @@
 #include "power_save_timer.h"
 #include "axp2101.h"
 #include "i2c_device.h"
+#include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -112,6 +113,33 @@ public:
         // to ensure lvgl objects are created before accessing them
     }
 
+    // Sprechblase: Text liegt in einer abgerundeten Blase im sichtbaren Kreis, mit Zeilenumbruch
+    void ApplyBubbleStyle() {
+        if (bottom_bar_ == nullptr) {
+            return;
+        }
+        auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+        const int bubble_w = LV_HOR_RES * 66 / 100;
+        lv_obj_set_width(bottom_bar_, bubble_w);
+        lv_obj_set_style_max_height(bottom_bar_, 190, 0);
+        lv_obj_set_style_radius(bottom_bar_, 30, 0);
+        lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_90, 0);
+        lv_obj_set_style_border_width(bottom_bar_, 2, 0);
+        lv_obj_set_style_border_color(bottom_bar_, lvgl_theme->border_color(), 0);
+        lv_obj_set_style_pad_all(bottom_bar_, 14, 0);
+        lv_obj_set_style_translate_y(bottom_bar_, -48, 0);
+        if (chat_message_label_ != nullptr) {
+            lv_obj_set_width(chat_message_label_, bubble_w - 32);
+            lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
+        }
+    }
+
+    virtual void SetTheme(Theme* theme) override {
+        SpiLcdDisplay::SetTheme(theme);
+        DisplayLockGuard lock(this);
+        ApplyBubbleStyle();
+    }
+
     virtual void SetupUI() override {
         // Call parent SetupUI() first to create all lvgl objects
         SpiLcdDisplay::SetupUI();
@@ -119,6 +147,7 @@ public:
         DisplayLockGuard lock(this);
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES*  0.1, 0);
         lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES*  0.1, 0);
+        ApplyBubbleStyle();
         // Rundes Display: Die obere Leiste (WLAN, Stumm) liegt sonst in den abgeschnittenen Ecken
         if (top_bar_ != nullptr) {
             lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 0.22, 0);
