@@ -976,6 +976,14 @@ config JC4827W543_EXTERNAL_AMP
         what a stock unit uses. Enable this only if you drive an external I2S
         amplifier from the expansion headers instead.
 
+config START_WITHOUT_SERVER
+    bool "Start with the stored server addresses when the server cannot be reached"
+    default n
+    help
+        Normally the device stays in the activation step and shows an error until the
+        server answers. With this option a device that already knows its server becomes
+        ready anyway and connects when a conversation starts.
+
 config LISTENING_TIMEOUT_SECONDS
     int "End the conversation after this many seconds of unanswered listening (0 = off)"
     range 0 600

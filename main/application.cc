@@ -492,6 +492,19 @@ void Application::CheckNewVersion() {
         auto check = ota_->CheckVersion();
         if (!check) {
             retry_count++;
+#if CONFIG_START_WITHOUT_SERVER
+            // Known device: start with the stored addresses instead of blocking on an error
+            // screen. Every conversation looks for a reachable server again.
+            if (retry_count >= 2 && ota_->UseStoredWebsocketConfig()) {
+                ESP_LOGW(TAG, "No server reachable, starting with the stored configuration");
+                return;
+            }
+            if (retry_count < 2) {
+                ESP_LOGW(TAG, "Check version failed: %s", check.error().ToString().c_str());
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
+            }
+#endif
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
                 return;

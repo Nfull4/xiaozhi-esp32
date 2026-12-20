@@ -1,6 +1,7 @@
 #include "ota.h"
 #include "assets/lang_config.h"
 #include "cjson_utils.h"
+#include "protocols/local_server.h"
 #include "protocols/protocol.h"
 #include "settings.h"
 #include "system_info.h"
@@ -128,7 +129,14 @@ NetworkResult<> Ota::CheckVersion() {
     current_version_ = app_desc->version;
     ESP_LOGI(TAG, "Current version: %s", current_version_.c_str());
 
-    std::string url = GetCheckVersionUrl();
+    std::string url =
+        prefer_public_url_ ? std::string() : LocalServer::GetReachableUrl("local_ota");
+    if (url.empty()) {
+        url = GetCheckVersionUrl();
+    } else {
+        // If the local answer is unusable, the next attempt goes to the public address
+        prefer_public_url_ = true;
+    }
     if (url.empty() || !IsValidUrl(url)) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
@@ -309,6 +317,15 @@ NetworkResult<> Ota::CheckVersion() {
 
     cJSON_Delete(root);
     return {};
+}
+
+bool Ota::UseStoredWebsocketConfig() {
+    Settings settings("websocket", false);
+    if (settings.GetString("url").empty() && settings.GetString("local_url").empty()) {
+        return false;
+    }
+    has_websocket_config_ = true;
+    return true;
 }
 
 void Ota::MarkCurrentVersionValid() {

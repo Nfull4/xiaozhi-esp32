@@ -27,6 +27,7 @@ private:
     int version_ = 1;
 
     void ParseServerHello(const cJSON* root);
+    bool ConnectTo(const std::string& url, const std::string& token);
     bool SendText(const std::string& text) override;
     std::string GetHelloMessage();
 };

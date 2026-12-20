@@ -18,6 +18,7 @@
                 "CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C=y",
                 "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
                 "CONFIG_LISTENING_TIMEOUT_SECONDS=30",
+                "CONFIG_START_WITHOUT_SERVER=y",
                 "CONFIG_USE_DEVICE_AEC=y"
             ]
         }
