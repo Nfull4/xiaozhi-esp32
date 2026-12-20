@@ -99,6 +99,12 @@ public:
     void ToggleChatState();
 
     /**
+     * End the running conversation (close the audio channel). Does nothing if none is open.
+     * Safe to call from any task.
+     */
+    void EndConversation();
+
+    /**
      * Start listening (event-based, thread-safe)
      * Sends MAIN_EVENT_START_LISTENING to be handled in Run()
      */

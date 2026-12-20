@@ -417,7 +417,16 @@ private:
         if (app.GetDeviceState() == kDeviceStateStarting) {
             return;
         }
-        app.Schedule([]() { Application::GetInstance().ToggleChatState(); });
+        // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
+        app.Schedule([]() {
+            auto& a = Application::GetInstance();
+            auto st = a.GetDeviceState();
+            if (st == kDeviceStateListening || st == kDeviceStateSpeaking) {
+                a.EndConversation();
+            } else if (st != kDeviceStateConnecting) {
+                a.ToggleChatState();
+            }
+        });
     }
 
     // 初始化工具
