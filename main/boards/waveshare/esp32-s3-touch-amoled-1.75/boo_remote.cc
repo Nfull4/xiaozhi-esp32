@@ -54,13 +54,17 @@ esp_err_t HandleStatus(httpd_req_t* req) {
     const std::string version = esp_app_get_description()->version;
     if (!json.empty() && json.back() == '}') {
         json.pop_back();
-        json += ",\"version\":\"" + version + "\"}";
+        Settings settings("wifi", false);
+        json += ",\"dim_min\":" + std::to_string(settings.GetInt("sleep_dim_min", -1)) +
+                ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
+                ",\"version\":\"" + version + "\"}";
     }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json.data(), json.size());
 }
 
-// Body: {"volume":0-100,"brightness":5-100,"assets_url":"http://...","reboot":true}, all optional
+// Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
+// "assets_url":"http://...","reboot":true}. 0 minutes switches the step off.
 esp_err_t HandleSet(httpd_req_t* req) {
     if (!IsAuthorized(req)) {
         return Reject(req, "403 Forbidden");
@@ -86,6 +90,10 @@ esp_err_t HandleSet(httpd_req_t* req) {
     const int volume = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 100) : -1;
     item = cJSON_GetObjectItem(root, "brightness");
     const int brightness = cJSON_IsNumber(item) ? std::clamp(item->valueint, 5, 100) : -1;
+    item = cJSON_GetObjectItem(root, "dim_min");
+    const int dim_min = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 1440) : -1;
+    item = cJSON_GetObjectItem(root, "off_min");
+    const int off_min = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 1440) : -1;
     item = cJSON_GetObjectItem(root, "assets_url");
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
     const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty();
@@ -96,7 +104,7 @@ esp_err_t HandleSet(httpd_req_t* req) {
         return Reject(req, "409 Conflict");
     }
     // Settings are written on the main task like all other changes
-    app.Schedule([volume, brightness, assets_url]() {
+    app.Schedule([volume, brightness, dim_min, off_min, assets_url]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -110,6 +118,16 @@ esp_err_t HandleSet(httpd_req_t* req) {
                 settings.SetInt("brightness", brightness);
             }
             board.GetBacklight()->SetBrightness(brightness);
+        }
+        if (dim_min >= 0 || off_min >= 0) {
+            // PowerSaveTimer picks these up by itself
+            Settings settings("wifi", true);
+            if (dim_min >= 0) {
+                settings.SetInt("sleep_dim_min", dim_min);
+            }
+            if (off_min >= 0) {
+                settings.SetInt("sleep_off_min", off_min);
+            }
         }
         if (!assets_url.empty()) {
             Settings settings("assets", true);
