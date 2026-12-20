@@ -509,6 +509,7 @@ private:
 
         // NACKs are expected while the controller sleeps and are handled in ReadTouch()
         esp_log_level_set("i2c.master", ESP_LOG_NONE);
+        esp_log_level_set("lcd_panel.io.i2c", ESP_LOG_NONE);
         xTaskCreate(
             [](void* arg) {
                 static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->TouchTask();
