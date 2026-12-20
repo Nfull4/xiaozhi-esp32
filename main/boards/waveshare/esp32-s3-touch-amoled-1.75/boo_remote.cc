@@ -55,6 +55,9 @@ esp_err_t HandleStatus(httpd_req_t* req) {
     if (!json.empty() && json.back() == '}') {
         json.pop_back();
         Settings settings("wifi", false);
+        // The display reports the dimmed value while it rests, the app needs the chosen one
+        Settings display("display", false);
+        json += ",\"brightness_set\":" + std::to_string(display.GetInt("brightness", 75));
         json += ",\"dim_min\":" + std::to_string(settings.GetInt("sleep_dim_min", -1)) +
                 ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
                 ",\"version\":\"" + version + "\"}";
