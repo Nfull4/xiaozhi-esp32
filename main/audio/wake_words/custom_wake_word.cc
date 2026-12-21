@@ -146,11 +146,22 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     }
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
-    multinet_model_data_ = multinet_->create(mn_name_, duration_);
-    if (multinet_model_data_ == nullptr) {
-        ESP_LOGE(TAG, "Not enough memory for %s", mn_name_);
+    if (multinet_ == nullptr) {
+        ESP_LOGE(TAG, "Unknown model %s", mn_name_);
         return false;
     }
+    {
+        // create() crashes with an incomplete model or without enough memory. After such a crash
+        // Boo starts once without a wake word instead of restarting forever.
+        Settings settings("wake", true);
+        if (settings.GetInt("trying", 0) != 0) {
+            ESP_LOGE(TAG, "%s crashed at the last start, skipped", mn_name_);
+            settings.SetInt("trying", 0);
+            return false;
+        }
+        settings.SetInt("trying", 1);
+    }
+    multinet_model_data_ = multinet_->create(mn_name_, duration_);
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
@@ -160,6 +171,7 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     esp_mn_commands_update();
     
     multinet_->print_active_speech_commands(multinet_model_data_);
+    Settings("wake", true).SetInt("trying", 0);
 #if CONFIG_SEND_WAKE_WORD_DATA
     if (!wake_word_audio_cache_.Initialize(16000 * 2)) {
         ESP_LOGW(TAG, "Wake-word audio upload disabled: PSRAM cache allocation failed");
