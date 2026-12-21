@@ -650,8 +650,9 @@ const std::string& AudioService::GetLastWakeWord() const {
     return audio_engine_ ? audio_engine_->GetLastDetectedWakeWord() : empty;
 }
 
-float AudioService::ProbeWakeWord(const int16_t* data, size_t samples) {
-    return audio_engine_initialized_ ? audio_engine_->ProbeWakeWord(data, samples) : -1;
+float AudioService::ProbeWakeWord(const int16_t* data, size_t samples, const std::string& candidates,
+                            std::string* heard) {
+    return audio_engine_initialized_ ? audio_engine_->ProbeWakeWord(data, samples, candidates, heard) : -1;
 }
 
 std::vector<std::string> AudioService::GetWakeWords() const {

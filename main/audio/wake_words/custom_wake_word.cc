@@ -165,17 +165,7 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
-    esp_mn_commands_clear();
-    for (int i = 0; i < commands_.size(); i++) {
-        const char* command = commands_[i].command.c_str();
-        if (strstr(mn_name_, "mn7_en") != nullptr) {
-            // Recognizes phonemes. Without them set_speech_commands() crashes
-            esp_mn_commands_phoneme_add(i + 1, command, command);
-        } else {
-            esp_mn_commands_add(i + 1, command);
-        }
-    }
-    esp_mn_commands_update();
+    LoadCommands(OwnSounds());
     
     multinet_->print_active_speech_commands(multinet_model_data_);
     Settings("wake", true).SetInt("trying", 0);
@@ -219,28 +209,77 @@ void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
     FeedSamples(data.data(), data.size(), false);
 }
 
-float CustomWakeWord::Probe(const int16_t* data, size_t samples) {
+std::vector<std::string> CustomWakeWord::OwnSounds() const {
+    std::vector<std::string> sounds;
+    for (const auto& command : commands_) {
+        sounds.push_back(command.command);
+    }
+    return sounds;
+}
+
+void CustomWakeWord::LoadCommands(const std::vector<std::string>& sounds) {
+    esp_mn_commands_clear();
+    for (size_t i = 0; i < sounds.size(); i++) {
+        const char* command = sounds[i].c_str();
+        if (strstr(mn_name_, "mn7_en") != nullptr) {
+            // Recognizes phonemes. Without them set_speech_commands() crashes
+            esp_mn_commands_phoneme_add(i + 1, command, command);
+        } else {
+            esp_mn_commands_add(i + 1, command);
+        }
+    }
+    esp_mn_commands_update();
+}
+
+float CustomWakeWord::Probe(const int16_t* data, size_t samples, const std::string& candidates,
+                            std::string* heard) {
     if (multinet_model_data_ == nullptr) {
         return 0;
     }
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    std::vector<std::string> sounds;
+    for (size_t pos = 0; pos < candidates.size();) {
+        const size_t end = std::min(candidates.find('|', pos), candidates.size());
+        if (end > pos) {
+            sounds.push_back(candidates.substr(pos, end - pos));
+        }
+        pos = end + 1;
+    }
+    if (!sounds.empty()) {
+        LoadCommands(sounds);
+    }
     const size_t chunk = multinet_->get_samp_chunksize(multinet_model_data_);
     multinet_->clean(multinet_model_data_);
-    multinet_->set_det_threshold(multinet_model_data_, 0.02f);
+    multinet_->set_det_threshold(multinet_model_data_, 0.005f);
     float best = 0;
+    std::string raw;
+    std::string match;
     std::vector<int16_t> buffer(chunk);
     for (size_t pos = 0; pos + chunk <= samples; pos += chunk) {
         std::copy(data + pos, data + pos + chunk, buffer.begin());
-        if (multinet_->detect(multinet_model_data_, buffer.data()) == ESP_MN_STATE_DETECTED) {
-            esp_mn_results_t* result = multinet_->get_results(multinet_model_data_);
+        const esp_mn_state_t state = multinet_->detect(multinet_model_data_, buffer.data());
+        esp_mn_results_t* result = multinet_->get_results(multinet_model_data_);
+        if (state == ESP_MN_STATE_DETECTED) {
             for (int i = 0; i < result->num; i++) {
-                best = std::max(best, result->prob[i]);
+                if (result->prob[i] > best) {
+                    best = result->prob[i];
+                    match = result->string;
+                    raw = result->raw_string;
+                }
             }
             multinet_->clean(multinet_model_data_);
+        } else if (best == 0 && result != nullptr && result->raw_string[0] != 0) {
+            raw = result->raw_string;
         }
         if ((pos / chunk) % 8 == 7) {
             vTaskDelay(1);
         }
+    }
+    if (heard != nullptr) {
+        *heard = match + "|" + raw;
+    }
+    if (!sounds.empty()) {
+        LoadCommands(OwnSounds());
     }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     multinet_->clean(multinet_model_data_);

@@ -104,7 +104,8 @@ esp_err_t HandleStatus(httpd_req_t* req) {
     return httpd_resp_send(req, json.data(), json.size());
 }
 
-// Tests the wake word with recorded speech: 16 kHz, 16 bit, mono, at most 6 seconds
+// Tests the wake word with recorded speech: 16 kHz, 16 bit, mono, at most 6 seconds.
+// X-Boo-Ph can name other sounds to try, separated by '|'.
 esp_err_t HandleWakeProbe(httpd_req_t* req) {
     if (!IsAuthorized(req)) {
         return Reject(req, "403 Forbidden");
@@ -116,6 +117,8 @@ esp_err_t HandleWakeProbe(httpd_req_t* req) {
         int16_t* data = nullptr;
         size_t bytes = 0;
         float result = -1;
+        std::string candidates;
+        std::string heard;
         SemaphoreHandle_t done = xSemaphoreCreateBinary();
         ~Job() {
             heap_caps_free(data);
@@ -124,6 +127,10 @@ esp_err_t HandleWakeProbe(httpd_req_t* req) {
     };
     Job job;
     job.bytes = req->content_len;
+    char candidates[400] = {};
+    if (httpd_req_get_hdr_value_str(req, "X-Boo-Ph", candidates, sizeof(candidates)) == ESP_OK) {
+        job.candidates = candidates;
+    }
     job.data = static_cast<int16_t*>(heap_caps_malloc(job.bytes, MALLOC_CAP_SPIRAM));
     if (job.data == nullptr) {
         return Reject(req, "503 Service Unavailable");
@@ -140,7 +147,7 @@ esp_err_t HandleWakeProbe(httpd_req_t* req) {
     auto run = [](void* arg) {
         auto* job = static_cast<Job*>(arg);
         job->result = Application::GetInstance().GetAudioService().ProbeWakeWord(
-            job->data, job->bytes / sizeof(int16_t));
+            job->data, job->bytes / sizeof(int16_t), job->candidates, &job->heard);
         xSemaphoreGive(job->done);
         vTaskSuspend(nullptr);  // Deleted by the creator, which owns the stack
     };
@@ -153,7 +160,13 @@ esp_err_t HandleWakeProbe(httpd_req_t* req) {
     vTaskDelay(pdMS_TO_TICKS(10));
     vTaskDeleteWithCaps(task);
     httpd_resp_set_type(req, "application/json");
-    const std::string json = "{\"prob\":" + std::to_string(job.result) + "}";
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "prob", job.result);
+    cJSON_AddStringToObject(root, "heard", job.heard.c_str());
+    char* text = cJSON_PrintUnformatted(root);
+    const std::string json = text != nullptr ? text : "{}";
+    cJSON_free(text);
+    cJSON_Delete(root);
     return httpd_resp_send(req, json.data(), json.size());
 }
 

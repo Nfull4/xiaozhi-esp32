@@ -30,7 +30,8 @@ public:
     virtual std::string GetWakeWordModelName() const = 0;
     virtual size_t GetFeedSize() const = 0;
     // See CustomWakeWord::Probe(), negative if the detector cannot be tested
-    virtual float ProbeWakeWord(const int16_t* data, size_t samples) { return -1; }
+    virtual float ProbeWakeWord(const int16_t* data, size_t samples, const std::string& candidates,
+                            std::string* heard) { return -1; }
 
     virtual void OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback) = 0;
     virtual void OnOutput(std::function<void(std::vector<int16_t>&& data)> callback) = 0;

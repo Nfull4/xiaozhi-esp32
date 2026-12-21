@@ -37,7 +37,8 @@ public:
     bool IsVoiceProcessingEnabled() const override;
     bool IsAfeWakeWord() const override { return HasWakeWord(); }
     std::vector<std::string> GetWakeWords() const override;
-    float ProbeWakeWord(const int16_t* data, size_t samples) override;
+    float ProbeWakeWord(const int16_t* data, size_t samples, const std::string& candidates,
+                            std::string* heard) override;
     std::string GetWakeWordModelName() const override;
     size_t GetFeedSize() const override;
 

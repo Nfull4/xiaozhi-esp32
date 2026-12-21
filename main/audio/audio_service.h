@@ -123,7 +123,8 @@ public:
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
     const std::string& GetLastWakeWord() const;
     std::vector<std::string> GetWakeWords() const;
-    float ProbeWakeWord(const int16_t* data, size_t samples);
+    float ProbeWakeWord(const int16_t* data, size_t samples, const std::string& candidates,
+                            std::string* heard);
     std::string GetWakeWordModelName() const;
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
