@@ -4,7 +4,9 @@
 #include <functional>
 #include <string>
 
-// Small HTTP interface for the phone app. Only the own server may use it: every request has to
+// Small HTTP interface for the phone app. Away from home the same settings arrive as tool calls
+// over the conversation link, or together with the answer to the start request.
+// Only the own server may use it: every request has to
 // carry the key that the server hands out together with the websocket settings.
 namespace BooRemote {
 // wake_up is called on the main task before a setting changes, extra_status returns additional

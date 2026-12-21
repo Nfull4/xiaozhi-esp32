@@ -875,7 +875,7 @@ private:
             [](void* arg) {
                 static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->OrientationTask();
             },
-            "orientation", 3072, this, 1, nullptr);
+            "orientation", 4096, this, 1, nullptr);
     }
 
     void TouchTask() {

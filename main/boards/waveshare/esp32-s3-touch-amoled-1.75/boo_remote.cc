@@ -5,6 +5,7 @@
 #include "boo_alarm.h"
 #include "backlight.h"
 #include "board.h"
+#include "mcp_server.h"
 #include "settings.h"
 
 #include <cJSON.h>
@@ -51,10 +52,7 @@ esp_err_t Reject(httpd_req_t* req, const char* status) {
     return httpd_resp_send(req, "", 0);
 }
 
-esp_err_t HandleStatus(httpd_req_t* req) {
-    if (!IsAuthorized(req)) {
-        return Reject(req, "403 Forbidden");
-    }
+std::string GetStatus() {
     std::string json = Board::GetInstance().GetDeviceStatusJson();
     const std::string version = esp_app_get_description()->version;
     if (!json.empty() && json.back() == '}') {
@@ -69,6 +67,14 @@ esp_err_t HandleStatus(httpd_req_t* req) {
                 ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
                 ",\"version\":\"" + version + "\"}";
     }
+    return json;
+}
+
+esp_err_t HandleStatus(httpd_req_t* req) {
+    if (!IsAuthorized(req)) {
+        return Reject(req, "403 Forbidden");
+    }
+    const std::string json = GetStatus();
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json.data(), json.size());
 }
@@ -76,6 +82,16 @@ esp_err_t HandleStatus(httpd_req_t* req) {
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
 // "shake":0|1,"shake_test":true,"alarms":[...],"reboot":true}. 0 minutes switches the step off.
+enum class Applied { kInvalid, kBusy, kOk, kOkReboot };
+Applied Apply(const std::string& body);
+
+void RebootSoon() {
+    ESP_LOGW(TAG, "Restart requested by the app");
+    vTaskDelay(pdMS_TO_TICKS(500));
+    auto& app = Application::GetInstance();
+    app.Schedule([&app]() { app.Reboot(); });
+}
+
 esp_err_t HandleSet(httpd_req_t* req) {
     if (!IsAuthorized(req)) {
         return Reject(req, "403 Forbidden");
@@ -92,10 +108,26 @@ esp_err_t HandleSet(httpd_req_t* req) {
         }
         received += ret;
     }
+    const Applied applied = Apply(body);
+    if (applied == Applied::kInvalid) {
+        return Reject(req, "400 Bad Request");
+    }
+    if (applied == Applied::kBusy) {
+        return Reject(req, "409 Conflict");
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, "{\"ok\":true}");
+    if (applied == Applied::kOkReboot) {
+        RebootSoon();
+    }
+    return err;
+}
+
+Applied Apply(const std::string& body) {
     cJSON* root = cJSON_Parse(body.c_str());
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
-        return Reject(req, "400 Bad Request");
+        return Applied::kInvalid;
     }
     const cJSON* item = cJSON_GetObjectItem(root, "volume");
     const int volume = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 100) : -1;
@@ -121,7 +153,7 @@ esp_err_t HandleSet(httpd_req_t* req) {
 
     auto& app = Application::GetInstance();
     if (app.GetDeviceState() == kDeviceStateUpgrading || app.GetDeviceState() == kDeviceStateStarting) {
-        return Reject(req, "409 Conflict");
+        return Applied::kBusy;
     }
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
@@ -161,14 +193,58 @@ esp_err_t HandleSet(httpd_req_t* req) {
             settings.SetString("download_url", assets_url);
         }
     });
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_sendstr(req, "{\"ok\":true}");
-    if (reboot) {
-        ESP_LOGW(TAG, "Restart requested by the app");
-        vTaskDelay(pdMS_TO_TICKS(500));
-        app.Schedule([&app]() { app.Reboot(); });
+    return reboot ? Applied::kOkReboot : Applied::kOk;
+}
+
+// Only the server can call these, the language model does not see them
+void AddTools() {
+    auto& mcp = McpServer::GetInstance();
+    mcp.AddUserOnlyTool("self.boo.status", "Settings and state for the phone app", PropertyList(),
+                        [](const PropertyList&) -> ReturnValue { return GetStatus(); });
+    mcp.AddUserOnlyTool("self.boo.set", "Change settings from the phone app",
+                        PropertyList({Property("json", kPropertyTypeString)}),
+                        [](const PropertyList& properties) -> ReturnValue {
+                            const Applied applied = Apply(properties["json"].value<std::string>());
+                            if (applied == Applied::kOkReboot) {
+                                auto& app = Application::GetInstance();
+                                app.Schedule([&app]() {
+                                    vTaskDelay(pdMS_TO_TICKS(800));  // Let the answer out
+                                    app.Reboot();
+                                });
+                            }
+                            return applied == Applied::kOk || applied == Applied::kOkReboot;
+                        });
+}
+
+// Changes made while the device was off or away come with the answer to the start request
+void TakeFromStartRequest() {
+    static esp_timer_handle_t timer = nullptr;
+    esp_timer_create_args_t args = {};
+    args.callback = [](void*) {
+        Application::GetInstance().Schedule([]() {
+            if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                return;
+            }
+            esp_timer_stop(timer);
+            std::string body;
+            {
+                Settings settings("websocket", true);
+                body = settings.GetString("set");
+                if (body.empty()) {
+                    return;
+                }
+                settings.EraseKey("set");  // First, so that a restart does not repeat it
+            }
+            if (Apply(body) == Applied::kOkReboot) {
+                RebootSoon();
+            }
+        });
+    };
+    args.name = "boo_set";
+    args.skip_unhandled_events = true;
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_periodic(timer, 2 * 1000000ULL);
     }
-    return err;
 }
 }  // namespace
 
@@ -177,13 +253,19 @@ void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, bool)> shake,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
-    if (server != nullptr) {
-        return;
-    }
+    static bool started = false;
     wake_up_ = std::move(wake_up);
     extra_status_ = std::move(extra_status);
     orientation_ = std::move(orientation);
     shake_ = std::move(shake);
+    if (!started) {
+        started = true;
+        AddTools();
+        TakeFromStartRequest();
+    }
+    if (server != nullptr) {
+        return;
+    }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = kPort;
     config.ctrl_port = 32790;  // The Wi-Fi setup page uses the default one

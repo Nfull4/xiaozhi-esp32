@@ -445,14 +445,20 @@ void Application::CheckAssetsVersion() {
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
 
-        bool success =
-            assets.Download(download_url, [this, display](int progress, size_t speed) -> void {
+        // A broken download leaves the device without a picture and wake word, so try again
+        bool success = false;
+        for (int attempt = 0; attempt < 4 && !success; attempt++) {
+            if (attempt > 0) {
+                vTaskDelay(pdMS_TO_TICKS(3000));
+            }
+            success = assets.Download(download_url, [this, display](int progress, size_t speed) -> void {
                 char buffer[32];
                 snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);
                 Schedule([display, message = std::string(buffer)]() {
                     display->SetChatMessage("system", message.c_str());
                 });
             });
+        }
 
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         vTaskDelay(pdMS_TO_TICKS(1000));
