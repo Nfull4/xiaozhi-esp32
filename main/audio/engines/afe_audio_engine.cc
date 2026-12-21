@@ -94,9 +94,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         });
         if (!custom_wake_word_->Initialize(codec_, models_)) {
             ESP_LOGE(TAG, "Failed to initialize MultiNet wake-word detector");
+            // Conversations by touch must still work
             custom_wake_word_.reset();
             wake_detector_ = WakeDetector::kNone;
-            return false;
         }
     } else if (wakenet_model_name != nullptr) {
         wake_detector_ = WakeDetector::kWakeNet;
@@ -317,6 +317,10 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
 }
 
 bool AfeAudioEngine::HasWakeWord() const { return wake_detector_ != WakeDetector::kNone; }
+
+float AfeAudioEngine::ProbeWakeWord(const int16_t* data, size_t samples) {
+    return custom_wake_word_ ? custom_wake_word_->Probe(data, samples) : -1;
+}
 
 std::vector<std::string> AfeAudioEngine::GetWakeWords() const {
     return custom_wake_word_ ? custom_wake_word_->GetWakeWords() : wake_words_;

@@ -28,6 +28,9 @@ public:
     bool Initialize(AudioCodec* codec, srmodel_list_t* models_list);
     void Feed(const std::vector<int16_t>& data);
     void FeedMono(const int16_t* data, size_t samples);
+    // Silent test with recorded speech: the microphone has to wait and nobody wakes up. Returns
+    // the best probability (0 to 1), 0 if nothing was recognized. Needs a large stack.
+    float Probe(const int16_t* data, size_t samples);
     void OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback);
     void Start();
     void Stop();
@@ -72,6 +75,7 @@ private:
 
     void FeedSamples(const int16_t* data, size_t samples, bool mono);
     void ParseWakenetModelConfig();
+    void ParseOwnWakeWord();
 };
 
 #endif

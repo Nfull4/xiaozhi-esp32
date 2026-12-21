@@ -2,12 +2,15 @@
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
+#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
+
+#include <algorithm>
 
 #define TAG "CustomWakeWord"
 
@@ -81,6 +84,31 @@ void CustomWakeWord::ParseWakenetModelConfig() {
     cJSON_Delete(root);
 }
 
+// The wake word chosen in the phone app wins over the one in the assets:
+// {"text":"Hallo Boo","ph":["hcLb Bo"],"thr":0.2}
+void CustomWakeWord::ParseOwnWakeWord() {
+    const std::string stored = Settings("wake", false).GetString("config");
+    if (stored.empty()) {
+        return;
+    }
+    cJSON* root = cJSON_Parse(stored.c_str());
+    const cJSON* text = cJSON_GetObjectItem(root, "text");
+    const cJSON* sounds = cJSON_GetObjectItem(root, "ph");
+    const cJSON* threshold = cJSON_GetObjectItem(root, "thr");
+    if (cJSON_IsString(text) && cJSON_IsArray(sounds) && cJSON_GetArraySize(sounds) > 0) {
+        commands_.clear();
+        const cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, sounds) {
+            if (cJSON_IsString(item)) {
+                commands_.push_back({item->valuestring, text->valuestring, "wake"});
+            }
+        }
+        if (cJSON_IsNumber(threshold)) {
+            threshold_ = threshold->valuedouble;
+        }
+    }
+    cJSON_Delete(root);
+}
 
 bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
     codec_ = codec;
@@ -97,6 +125,7 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     } else {
         models_ = models_list;
         ParseWakenetModelConfig();
+        ParseOwnWakeWord();
     }
 
     if (models_ == nullptr || models_->num == -1) {
@@ -118,6 +147,10 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+    if (multinet_model_data_ == nullptr) {
+        ESP_LOGE(TAG, "Not enough memory for %s", mn_name_);
+        return false;
+    }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
@@ -165,6 +198,35 @@ void CustomWakeWord::Stop() {
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
     FeedSamples(data.data(), data.size(), false);
+}
+
+float CustomWakeWord::Probe(const int16_t* data, size_t samples) {
+    if (multinet_model_data_ == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    const size_t chunk = multinet_->get_samp_chunksize(multinet_model_data_);
+    multinet_->clean(multinet_model_data_);
+    multinet_->set_det_threshold(multinet_model_data_, 0.02f);
+    float best = 0;
+    std::vector<int16_t> buffer(chunk);
+    for (size_t pos = 0; pos + chunk <= samples; pos += chunk) {
+        std::copy(data + pos, data + pos + chunk, buffer.begin());
+        if (multinet_->detect(multinet_model_data_, buffer.data()) == ESP_MN_STATE_DETECTED) {
+            esp_mn_results_t* result = multinet_->get_results(multinet_model_data_);
+            for (int i = 0; i < result->num; i++) {
+                best = std::max(best, result->prob[i]);
+            }
+            multinet_->clean(multinet_model_data_);
+        }
+        if ((pos / chunk) % 8 == 7) {
+            vTaskDelay(1);
+        }
+    }
+    multinet_->set_det_threshold(multinet_model_data_, threshold_);
+    multinet_->clean(multinet_model_data_);
+    input_buffer_.clear();
+    return best;
 }
 
 void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {

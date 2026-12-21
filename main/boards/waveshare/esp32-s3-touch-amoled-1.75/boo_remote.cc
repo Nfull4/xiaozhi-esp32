@@ -22,6 +22,8 @@
 #include <utility>
 #include <memory>
 
+#include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 
 #define TAG "BooRemote"
@@ -34,6 +36,7 @@ std::function<void()> wake_up_;
 std::function<std::string()> extra_status_;
 std::function<void(int, int, bool)> orientation_;
 std::function<void(int, bool)> shake_;
+std::function<void(int)> boot_mode_;
 
 bool IsAuthorized(httpd_req_t* req) {
     char sent[80] = {};
@@ -68,6 +71,22 @@ std::string GetStatus() {
         json += ",\"brightness_set\":" + std::to_string(display.GetInt("brightness", 75));
         json += ",\"uptime_s\":" + std::to_string(esp_timer_get_time() / 1000000) +
                 (extra_status_ ? "," + extra_status_() : std::string());
+        std::string wake;
+        auto& audio = Application::GetInstance().GetAudioService();
+        const auto words = audio.GetWakeWords();
+        if (!words.empty()) {
+            wake = words.front();
+        }
+        cJSON* text = cJSON_CreateString(wake.c_str());
+        char* quoted = cJSON_PrintUnformatted(text);
+        json += ",\"wake\":{\"text\":" + std::string(quoted != nullptr ? quoted : "\"\"") +
+                ",\"on\":" + (audio.IsWakeWordRunning() ? "true" : "false") + "}";
+        cJSON_free(quoted);
+        cJSON_Delete(text);
+        json += ",\"heap\":{\"internal\":" +
+                std::to_string(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) + ",\"internal_min\":" +
+                std::to_string(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)) + ",\"psram\":" +
+                std::to_string(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) + "}";
         json += ",\"dim_min\":" + std::to_string(settings.GetInt("sleep_dim_min", -1)) +
                 ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
                 ",\"picture_ok\":" + (Assets::GetInstance().partition_valid() ? "true" : "false") +
@@ -82,6 +101,59 @@ esp_err_t HandleStatus(httpd_req_t* req) {
     }
     const std::string json = GetStatus();
     httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json.data(), json.size());
+}
+
+// Tests the wake word with recorded speech: 16 kHz, 16 bit, mono, at most 6 seconds
+esp_err_t HandleWakeProbe(httpd_req_t* req) {
+    if (!IsAuthorized(req)) {
+        return Reject(req, "403 Forbidden");
+    }
+    if (req->content_len < 3200 || req->content_len > 192000) {
+        return Reject(req, "400 Bad Request");
+    }
+    struct Job {
+        int16_t* data = nullptr;
+        size_t bytes = 0;
+        float result = -1;
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        ~Job() {
+            heap_caps_free(data);
+            vSemaphoreDelete(done);
+        }
+    };
+    Job job;
+    job.bytes = req->content_len;
+    job.data = static_cast<int16_t*>(heap_caps_malloc(job.bytes, MALLOC_CAP_SPIRAM));
+    if (job.data == nullptr) {
+        return Reject(req, "503 Service Unavailable");
+    }
+    size_t received = 0;
+    while (received < job.bytes) {
+        int ret = httpd_req_recv(req, reinterpret_cast<char*>(job.data) + received,
+                                 job.bytes - received);
+        if (ret <= 0) {
+            return ESP_FAIL;
+        }
+        received += ret;
+    }
+    auto run = [](void* arg) {
+        auto* job = static_cast<Job*>(arg);
+        job->result = Application::GetInstance().GetAudioService().ProbeWakeWord(
+            job->data, job->bytes / sizeof(int16_t));
+        xSemaphoreGive(job->done);
+        vTaskSuspend(nullptr);  // Deleted by the creator, which owns the stack
+    };
+    TaskHandle_t task = nullptr;
+    if (xTaskCreatePinnedToCoreWithCaps(run, "wake_probe", 16384, &job, 2, &task, 1,
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+        return Reject(req, "503 Service Unavailable");
+    }
+    xSemaphoreTake(job.done, portMAX_DELAY);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDeleteWithCaps(task);
+    httpd_resp_set_type(req, "application/json");
+    const std::string json = "{\"prob\":" + std::to_string(job.result) + "}";
     return httpd_resp_send(req, json.data(), json.size());
 }
 
@@ -111,7 +183,8 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "shake":0|1,"shake_test":true,"alarms":[...],"reboot":true}. 0 minutes switches the step off.
+// "boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"shake":0|1,"shake_test":true,
+//"alarms":[...],"reboot":true}. 0 minutes switches the step off.
 enum class Applied { kInvalid, kBusy, kOk, kOkReboot };
 Applied Apply(const std::string& body);
 
@@ -175,10 +248,23 @@ Applied Apply(const std::string& body) {
     item = cJSON_GetObjectItem(root, "shake");
     const int shake = cJSON_IsNumber(item) ? (item->valueint != 0 ? 1 : 0) : -1;
     const bool shake_test = cJSON_IsTrue(cJSON_GetObjectItem(root, "shake_test"));
+    item = cJSON_GetObjectItem(root, "boot_mode");
+    const int boot_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
+    std::string wake;
+    item = cJSON_GetObjectItem(root, "wake");
+    if (cJSON_IsObject(item) && cJSON_IsString(cJSON_GetObjectItem(item, "text")) &&
+        cJSON_GetArraySize(cJSON_GetObjectItem(item, "ph")) > 0) {
+        char* text = cJSON_PrintUnformatted(item);
+        wake = text != nullptr ? text : "";
+        cJSON_free(text);
+        if (wake == Settings("wake", false).GetString("config")) {
+            wake.clear();  // Unchanged, no restart needed
+        }
+    }
     item = cJSON_GetObjectItem(root, "assets_url");
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
     BooAlarm::SetFromJson(cJSON_GetObjectItem(root, "alarms"));
-    const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty();
+    const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty() || !wake.empty();
     cJSON_Delete(root);
 
     auto& app = Application::GetInstance();
@@ -187,7 +273,7 @@ Applied Apply(const std::string& body) {
     }
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  shake, shake_test, assets_url]() {
+                  shake, shake_test, boot_mode, wake, assets_url]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -217,6 +303,13 @@ Applied Apply(const std::string& body) {
         }
         if ((shake >= 0 || shake_test) && shake_) {
             shake_(shake, shake_test);
+        }
+        if (boot_mode >= 0 && boot_mode_) {
+            boot_mode_(boot_mode);
+        }
+        if (!wake.empty()) {
+            Settings settings("wake", true);
+            settings.SetString("config", wake);
         }
         if (!assets_url.empty()) {
             Settings settings("assets", true);
@@ -287,7 +380,7 @@ void TakeFromStartRequest() {
 
 void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, int, bool)> orientation,
-                      std::function<void(int, bool)> shake,
+                      std::function<void(int, bool)> shake, std::function<void(int)> boot_mode,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     static bool started = false;
@@ -295,6 +388,7 @@ void BooRemote::Start(std::function<void()> wake_up,
     extra_status_ = std::move(extra_status);
     orientation_ = std::move(orientation);
     shake_ = std::move(shake);
+    boot_mode_ = std::move(boot_mode);
     if (!started) {
         started = true;
         AddTools();
@@ -320,6 +414,11 @@ void BooRemote::Start(std::function<void()> wake_up,
     status.method = HTTP_GET;
     status.handler = HandleStatus;
     httpd_register_uri_handler(server, &status);
+    httpd_uri_t probe = {};
+    probe.uri = "/boo/weckprobe";
+    probe.method = HTTP_POST;
+    probe.handler = HandleWakeProbe;
+    httpd_register_uri_handler(server, &probe);
     httpd_uri_t picture = {};
     picture.uri = "/boo/bild";
     picture.method = HTTP_GET;

@@ -37,6 +37,7 @@ public:
     bool IsVoiceProcessingEnabled() const override;
     bool IsAfeWakeWord() const override { return HasWakeWord(); }
     std::vector<std::string> GetWakeWords() const override;
+    float ProbeWakeWord(const int16_t* data, size_t samples) override;
     std::string GetWakeWordModelName() const override;
     size_t GetFeedSize() const override;
 
@@ -60,7 +61,7 @@ private:
     static constexpr EventBits_t kWakeWordEnabled = 1 << 0;
     static constexpr EventBits_t kVoiceProcessingEnabled = 1 << 1;
     static constexpr EventBits_t kAfeActive = 1 << 2;
-    static constexpr size_t kProcessingTaskStackSize = 4096;
+    static constexpr size_t kProcessingTaskStackSize = 8192;
 
     AudioCodec* codec_ = nullptr;
     srmodel_list_t* models_ = nullptr;

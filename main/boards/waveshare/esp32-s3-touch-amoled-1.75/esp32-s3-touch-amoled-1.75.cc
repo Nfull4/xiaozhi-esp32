@@ -16,6 +16,7 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_lcd_panel_vendor.h>
@@ -322,6 +323,19 @@ public:
         return shown;
     }
 
+    // Nothing to draw while the screen is off
+    void PauseMotion(bool pause) {
+        DisplayLockGuard lock(this);
+        if (gif_controller_ == nullptr) {
+            return;
+        }
+        if (pause) {
+            gif_controller_->Pause();
+        } else {
+            gif_controller_->Resume();
+        }
+    }
+
     void SetBattery(int level, bool charging) {
         const int value = level + (charging ? 1000 : 0);
         if (shown_battery_.exchange(value) == value) {
@@ -434,6 +448,11 @@ private:
     std::atomic<bool> shake_enabled_ = true;
     std::atomic<uint32_t> shake_count_ = 0;
     BooRemarks remarks_;  // Main task only
+    // What the BOOT button does
+    enum BootMode { kBootTalk = 0, kBootSleep = 1, kBootScreen = 2 };
+    std::atomic<int> boot_mode_ = kBootSleep;
+    std::atomic<bool> screen_off_ = false;
+    esp_timer_handle_t rest_timer_ = nullptr;
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
@@ -480,7 +499,7 @@ private:
         esp_timer_create_args_t args = {};
         args.callback = [](void*) { esp_restart(); };
         args.name = "sleep_guard";
-        esp_timer_handle_t guard = nullptr;
+        esp_timer_handle_t guard = nullptr;  // seconds 0: only a button wakes the device
         if (esp_timer_create(&args, &guard) == ESP_OK) {
             esp_timer_start_once(guard, 10 * 1000000ULL);
         }
@@ -498,7 +517,9 @@ private:
         gpio_set_level(PIN_NUM_TOUCH_RST, 0);
         gpio_hold_en(PIN_NUM_TOUCH_RST);
 
-        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(seconds * 1000000ULL));
+        if (seconds > 0) {
+            ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(seconds * 1000000ULL));
+        }
         rtc_gpio_pullup_en(BOOT_BUTTON_GPIO);
         rtc_gpio_pulldown_dis(BOOT_BUTTON_GPIO);
         esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
@@ -517,6 +538,95 @@ private:
 #endif
         BooAlarm::SaveSleepStage(4);
         esp_deep_sleep_start();
+    }
+
+    // Main task
+    void SetScreen(bool on) {
+        if (screen_off_ != on) {
+            return;
+        }
+        screen_off_ = !on;
+        {
+            DisplayLockGuard lock(display_);
+            esp_lcd_panel_disp_on_off(panel_, on);
+        }
+        display_->PauseMotion(!on);
+        if (on) {
+            esp_timer_stop(rest_timer_);
+            power_save_timer_->WakeUp();
+        } else if (boot_mode_ == kBootSleep) {
+            StartRestTimer();
+        }
+    }
+
+    // The screen stays off for a minute first, so that a second press brings it back at once
+    void StartRestTimer() {
+        esp_timer_stop(rest_timer_);
+        esp_timer_start_once(rest_timer_, 60 * 1000000ULL);
+    }
+
+    // Main task, a minute after the screen was switched off with the button
+    void Rest() {
+        if (!screen_off_ || boot_mode_ != kBootSleep) {
+            return;
+        }
+        const int64_t seconds = BooAlarm::SecondsToNext();
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
+            !pmic_->IsDischarging() || seconds <= 120) {
+            StartRestTimer();
+            return;
+        }
+        if (pmic_->GetLevel() < 8) {
+            pmic_->PowerOff();
+            return;
+        }
+        if (seconds > 14 * 86400) {
+            DeepSleep(0);
+        }
+        DeepSleep(std::max<int64_t>(seconds - 45 - std::min<int64_t>(seconds / 50, 1200), 30));
+    }
+
+    void ChangeBootMode(int mode) {
+        boot_mode_ = mode;
+        Settings settings("display", true);
+        settings.SetInt("boot_mode", mode);
+        if (screen_off_ && mode == kBootSleep) {
+            StartRestTimer();
+        }
+    }
+
+    // Main task
+    void OnBootButton() {
+        auto& app = Application::GetInstance();
+        if (boot_mode_ == kBootTalk) {
+            SetScreen(true);
+            app.ToggleChatState();
+            return;
+        }
+        if (screen_off_) {
+            SetScreen(true);
+            return;
+        }
+        const auto state = app.GetDeviceState();
+        if (state == kDeviceStateUpgrading) {
+            return;
+        }
+        if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+            app.EndConversation();
+        }
+        SetScreen(false);
+    }
+
+    void InitializeBootMode() {
+        boot_mode_ = std::clamp<int>(Settings("display", false).GetInt("boot_mode", kBootSleep), 0, 2);
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            Application::GetInstance().Schedule(
+                [arg]() { static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->Rest(); });
+        };
+        args.arg = this;
+        args.name = "boot_rest";
+        ESP_ERROR_CHECK(esp_timer_create(&args, &rest_timer_));
     }
 
     // Zurueck ins bekannte WLAN (z. B. Handy-Hotspot), statt im Einrichtungsmodus zu bleiben
@@ -608,6 +718,9 @@ private:
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
+                if (esp_reset_reason() == ESP_RST_DEEPSLEEP && esp_timer_get_time() < 8000000) {
+                    return;  // Still the press that woke the device
+                }
                 EnterWifiConfigMode();
                 return;
             }
@@ -616,7 +729,7 @@ private:
                 RetryKnownWifi();
                 return;
             }
-            app.ToggleChatState();
+            app.Schedule([this]() { OnBootButton(); });
         });
 
 #if CONFIG_USE_DEVICE_AEC
@@ -814,7 +927,7 @@ private:
         auto& app = Application::GetInstance();
         const auto state = app.GetDeviceState();
         if (state == kDeviceStateStarting || state == kDeviceStateUpgrading ||
-            state == kDeviceStateNotifying) {
+            state == kDeviceStateNotifying || screen_off_) {
             return;
         }
         ++shake_count_;
@@ -944,8 +1057,8 @@ private:
         }
         last_tap_ms_ = now_ms;
         auto& app = Application::GetInstance();
-        if (app.GetDeviceState() == kDeviceStateStarting) {
-            return;
+        if (app.GetDeviceState() == kDeviceStateStarting || screen_off_) {
+            return;  // Switched off with the button: nothing happens by accident in a pocket
         }
         // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
         app.Schedule([this]() {
@@ -984,6 +1097,7 @@ public:
         InitializeSpi();
         InitializeDisplay();
         InitializeTouch();
+        InitializeBootMode();
         InitializeButtons();
         InitializeTools();
         InitializeOfflineTimer();
@@ -999,8 +1113,9 @@ public:
                              ChangeOrientation(mode, direction, calibrate);
                          },
                          [this](int enabled, bool try_now) { ChangeShake(enabled, try_now); },
+                         [this](int mode) { ChangeBootMode(mode); },
                          [this]() {
-                             return "\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                             return "\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
                                     "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +
@@ -1062,6 +1177,10 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
+            if (screen_off_) {
+                // A conversation, a reminder or an update starts
+                Application::GetInstance().Schedule([this]() { SetScreen(true); });
+            }
         }
         WifiBoard::SetPowerSaveLevel(level);
     }
