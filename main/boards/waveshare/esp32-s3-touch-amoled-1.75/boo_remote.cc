@@ -27,6 +27,7 @@ constexpr int kMaxBody = 4096;
 std::function<void()> wake_up_;
 std::function<std::string()> extra_status_;
 std::function<void(int, int, bool)> orientation_;
+std::function<void(int, bool)> shake_;
 
 bool IsAuthorized(httpd_req_t* req) {
     char sent[80] = {};
@@ -74,7 +75,7 @@ esp_err_t HandleStatus(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "alarms":[...],"reboot":true}. 0 minutes switches the step off.
+// "shake":0|1,"shake_test":true,"alarms":[...],"reboot":true}. 0 minutes switches the step off.
 esp_err_t HandleSet(httpd_req_t* req) {
     if (!IsAuthorized(req)) {
         return Reject(req, "403 Forbidden");
@@ -109,6 +110,9 @@ esp_err_t HandleSet(httpd_req_t* req) {
     item = cJSON_GetObjectItem(root, "orient_dir");
     const int orient_dir = cJSON_IsNumber(item) ? (item->valueint < 0 ? -1 : 1) : 0;
     const bool orient_calibrate = cJSON_IsTrue(cJSON_GetObjectItem(root, "orient_calibrate"));
+    item = cJSON_GetObjectItem(root, "shake");
+    const int shake = cJSON_IsNumber(item) ? (item->valueint != 0 ? 1 : 0) : -1;
+    const bool shake_test = cJSON_IsTrue(cJSON_GetObjectItem(root, "shake_test"));
     item = cJSON_GetObjectItem(root, "assets_url");
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
     BooAlarm::SetFromJson(cJSON_GetObjectItem(root, "alarms"));
@@ -121,7 +125,7 @@ esp_err_t HandleSet(httpd_req_t* req) {
     }
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  assets_url]() {
+                  shake, shake_test, assets_url]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -149,6 +153,9 @@ esp_err_t HandleSet(httpd_req_t* req) {
         if ((orient_mode >= 0 || orient_dir != 0 || orient_calibrate) && orientation_) {
             orientation_(orient_mode, orient_dir, orient_calibrate);
         }
+        if ((shake >= 0 || shake_test) && shake_) {
+            shake_(shake, shake_test);
+        }
         if (!assets_url.empty()) {
             Settings settings("assets", true);
             settings.SetString("download_url", assets_url);
@@ -167,6 +174,7 @@ esp_err_t HandleSet(httpd_req_t* req) {
 
 void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, int, bool)> orientation,
+                      std::function<void(int, bool)> shake,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     if (server != nullptr) {
@@ -175,6 +183,7 @@ void BooRemote::Start(std::function<void()> wake_up,
     wake_up_ = std::move(wake_up);
     extra_status_ = std::move(extra_status);
     orientation_ = std::move(orientation);
+    shake_ = std::move(shake);
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = kPort;
     config.ctrl_port = 32790;  // The Wi-Fi setup page uses the default one

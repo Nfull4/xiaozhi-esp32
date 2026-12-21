@@ -19,6 +19,9 @@ void SetFromJson(const cJSON* list);
 // Seconds until the next reminder, negative if it is overdue, INT64_MAX if there is none
 int64_t SecondsToNext();
 
+// Address on the own server, "path" follows after /xiaozhi/. Empty if none is known.
+std::string GetServerUrl(const std::string& path);
+
 // How far switching off for a reminder got: 1 audio, 2 Wi-Fi, 3 display, 4 asleep
 void SaveSleepStage(int stage);
 

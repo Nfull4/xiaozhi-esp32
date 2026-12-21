@@ -27,7 +27,7 @@ public:
 
     bool Start(std::string audio_url, std::vector<NotifySubtitle> subtitles, uint32_t playback_id,
                SubtitleCallback subtitle_callback, FinishedCallback finished_callback,
-               bool send_identity = false);
+               bool send_identity = false, int own_timeout_ms = 25000);
     void Stop();
     void OnPlaybackProgress(uint32_t playback_id, uint32_t media_position_ms);
     void OnPlaybackDrained();
@@ -49,6 +49,7 @@ private:
     size_t next_subtitle_index_ = 0;
     bool active_ = false;
     bool send_identity_ = false;  // Own server only: it checks who asks
+    int own_timeout_ms_ = 25000;
     bool worker_running_ = false;
     bool cancelled_ = false;
     bool http_finished_ = false;

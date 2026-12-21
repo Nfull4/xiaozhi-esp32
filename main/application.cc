@@ -1279,13 +1279,22 @@ void Application::ConfigureWakeWordForListening() {
 }
 
 bool Application::PlayNotification(const std::string& audio_url, const std::string& title,
-                                   const std::string& text) {
+                                   const std::string& text, const std::string& emotion) {
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         return false;
     }
+    if (remark_timer_ != nullptr) {
+        esp_timer_stop(remark_timer_);  // Do not clear what is shown from now on
+    }
     notification_title_ = title;
     notification_text_ = text;
+    notification_emotion_ = emotion;
     StartNotification(audio_url, {{.start_ms = 0, .text = text}}, true);
+    if (!emotion.empty() && GetDeviceState() == kDeviceStateNotifying) {
+        auto display = Board::GetInstance().GetDisplay();
+        display->SetEmotion(emotion.c_str());
+        display->SetChatMessage("assistant", text.c_str());
+    }
     return true;
 }
 
@@ -1293,6 +1302,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
                                     bool own_server) {
     if (!own_server) {
         notification_text_.clear();
+        notification_emotion_.clear();
     }
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
@@ -1332,7 +1342,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         [this](uint32_t id, bool success) {
             Schedule([this, id, success]() { HandleNotificationFinished(id, success); });
         },
-        own_server);
+        own_server, notification_emotion_.empty() ? 25000 : 8000);
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
@@ -1358,11 +1368,31 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
     StopNotification();
-    if (!success && !notification_text_.empty()) {
+    if (!success && !notification_emotion_.empty()) {
+        // A remark without speech: leave the text for a moment only
+        Alert(notification_title_.c_str(), notification_text_.c_str(),
+              notification_emotion_.c_str(), "");
+        if (remark_timer_ == nullptr) {
+            esp_timer_create_args_t args = {};
+            args.callback = [](void* arg) {
+                static_cast<Application*>(arg)->Schedule([app = static_cast<Application*>(arg)]() {
+                    if (app->last_error_message_.empty()) {
+                        app->DismissAlert();
+                    }
+                });
+            };
+            args.arg = this;
+            args.name = "remark";
+            esp_timer_create(&args, &remark_timer_);
+        }
+        esp_timer_stop(remark_timer_);
+        esp_timer_start_once(remark_timer_, 4 * 1000000ULL);
+    } else if (!success && !notification_text_.empty()) {
         Alert(notification_title_.c_str(), notification_text_.c_str(), "bell",
               Lang::Sounds::OGG_EXCLAMATION);
     }
     notification_text_.clear();
+    notification_emotion_.clear();
 }
 
 void Application::Schedule(std::function<void()>&& callback) {

@@ -30,7 +30,8 @@ NotifyPlayer::~NotifyPlayer() { Stop(); }
 
 bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subtitles,
                          uint32_t playback_id, SubtitleCallback subtitle_callback,
-                         FinishedCallback finished_callback, bool send_identity) {
+                         FinishedCallback finished_callback, bool send_identity,
+                         int own_timeout_ms) {
     if (playback_id == 0 || !IsSupportedUrl(audio_url)) {
         return false;
     }
@@ -55,6 +56,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         underrun_count_ = 0;
         next_subtitle_index_ = 0;
         send_identity_ = send_identity;
+        own_timeout_ms_ = own_timeout_ms;
         active_ = true;
         worker_running_ = true;
         cancelled_ = false;
@@ -177,9 +179,11 @@ void NotifyPlayer::WorkerTask() {
     std::string audio_url;
     uint32_t playback_id = 0;
     bool send_identity = false;
+    int own_timeout_ms = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         send_identity = send_identity_;
+        own_timeout_ms = own_timeout_ms_;
         audio_url = audio_url_;
         playback_id = playback_id_;
     }
@@ -188,7 +192,7 @@ void NotifyPlayer::WorkerTask() {
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (http) {
         // The own server creates the speech while the device waits
-        http->SetTimeout(send_identity ? 25000 : kHttpTimeoutMs);
+        http->SetTimeout(send_identity ? own_timeout_ms : kHttpTimeoutMs);
         if (send_identity) {
             http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
             http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());

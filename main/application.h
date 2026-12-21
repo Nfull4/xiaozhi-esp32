@@ -129,9 +129,11 @@ public:
      * Play an announcement of the own server while the device is idle, main task only.
      * If the audio cannot be loaded, title and text are shown with a sound instead.
      * Returns false if the device is busy.
+     * With an emotion it is a short remark: the face shows it, the text appears at once and
+     * nothing stays on the screen afterwards.
      */
     bool PlayNotification(const std::string& audio_url, const std::string& title,
-                          const std::string& text);
+                          const std::string& text, const std::string& emotion = "");
     /** Receives the "alarms" array of the server; called on the network task */
     void SetAlarmsHandler(std::function<void(const cJSON*)> handler) {
         alarms_handler_ = std::move(handler);
@@ -165,6 +167,8 @@ private:
     uint32_t notification_playback_id_ = 0;
     std::string notification_title_;
     std::string notification_text_;  // Shown if the audio fails
+    std::string notification_emotion_;  // Only for short remarks
+    esp_timer_handle_t remark_timer_ = nullptr;
     std::function<void(const cJSON*)> alarms_handler_;
     std::unique_ptr<Ota> ota_;
 

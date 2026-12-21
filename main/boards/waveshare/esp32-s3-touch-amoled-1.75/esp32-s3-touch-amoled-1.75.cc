@@ -14,6 +14,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -24,8 +25,11 @@
 #include <driver/i2c_master.h>
 #include <driver/rtc_io.h>
 #include "boo_alarm.h"
+#include "boo_gesture.h"
 #include "boo_orientation.h"
+#include "boo_remarks.h"
 #include "boo_remote.h"
+#include "boo_shake.h"
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
@@ -149,6 +153,7 @@ static const co5300_lcd_init_cmd_t vendor_specific_init[] = {
 class CustomLcdDisplay : public SpiLcdDisplay {
 private:
     const LvglImage* shown_emotion_ = nullptr;
+    BooGesture gesture_;
 
 public:
     static void rounder_event_cb(lv_event_t* e) {
@@ -309,10 +314,20 @@ public:
         if (lv_display_get_rotation(display_) != rotation) {
             lv_display_set_rotation(display_, rotation);
         }
-        if (emoji_image_ != nullptr) {
-            // LVGL turns images clockwise for positive values, in tenths of a degree
-            lv_image_set_rotation(emoji_image_, -extra_ccw * 10);
-        }
+        // LVGL turns images clockwise for positive values, in tenths of a degree
+        gesture_.SetBaseRotation(-extra_ccw * 10);
+    }
+
+    void PlayGesture(BooGesture::Kind kind) {
+        DisplayLockGuard lock(this);
+        gesture_.Play(kind);
+    }
+
+    bool HasFace(const char* emotion) {
+        DisplayLockGuard lock(this);
+        auto theme = static_cast<LvglTheme*>(current_theme_);
+        auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
+        return collection != nullptr && collection->GetEmojiImage(emotion) != nullptr;
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {
@@ -333,7 +348,7 @@ public:
             lv_image_set_scale(emoji_image_, 170);
         }
         if (emoji_box_ != nullptr) {
-            lv_obj_set_style_translate_y(emoji_box_, -22, 0);
+            lv_obj_set_style_translate_y(emoji_box_, BooGesture::kBoxY, 0);
             // A turned robot is wider than its box
             lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
         }
@@ -345,6 +360,9 @@ public:
             lv_obj_set_style_transform_pivot_y(battery_label_, LV_PCT(50), 0);
             lv_obj_set_style_transform_scale(battery_label_, 384, 0);
             lv_obj_align(battery_label_, LV_ALIGN_RIGHT_MID, -42, 0);
+        }
+        if (emoji_box_ != nullptr && emoji_image_ != nullptr) {
+            gesture_.Create(lv_screen_active(), emoji_box_, emoji_image_);
         }
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     }
@@ -393,6 +411,9 @@ private:
     std::atomic<int> orient_raw_ = -1;   // last measured angle, -1 while lying flat or unknown
     std::atomic<int> orient_shown_ = 0;  // what the display and robot show together
     std::atomic<bool> orient_recheck_ = false;
+    std::atomic<bool> shake_enabled_ = true;
+    std::atomic<uint32_t> shake_count_ = 0;
+    BooRemarks remarks_;  // Main task only
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
@@ -721,8 +742,8 @@ private:
                 imu_device_ = nullptr;
                 continue;
             }
-            // Register auto-increment, little endian; accelerometer +/-2 g at 31 Hz; enable it
-            static const uint8_t kSetup[][2] = {{0x02, 0x40}, {0x03, 0x07}, {0x08, 0x01}};
+            // Register auto-increment, little endian; accelerometer +/-4 g at 62 Hz; enable it
+            static const uint8_t kSetup[][2] = {{0x02, 0x40}, {0x03, 0x17}, {0x08, 0x01}};
             for (const auto& cmd : kSetup) {
                 if (i2c_master_transmit(imu_device_, cmd, 2, 20) != ESP_OK) {
                     return false;
@@ -735,15 +756,16 @@ private:
         return false;
     }
 
-    bool ReadAccel(int& x, int& y) {
+    bool ReadAccel(int& x, int& y, int& z) {
         const uint8_t reg = 0x35;
         uint8_t data[6] = {};
         if (i2c_master_transmit_receive(imu_device_, &reg, 1, data, sizeof(data), 20) != ESP_OK) {
             return false;
         }
-        // +/-2 g: 16384 counts per g, converted to mg
-        x = static_cast<int16_t>(data[0] | (data[1] << 8)) * 1000 / 16384;
-        y = static_cast<int16_t>(data[2] | (data[3] << 8)) * 1000 / 16384;
+        // +/-4 g: 8192 counts per g, converted to mg
+        x = static_cast<int16_t>(data[0] | (data[1] << 8)) * 1000 / 8192;
+        y = static_cast<int16_t>(data[2] | (data[3] << 8)) * 1000 / 8192;
+        z = static_cast<int16_t>(data[4] | (data[5] << 8)) * 1000 / 8192;
         return true;
     }
 
@@ -752,6 +774,37 @@ private:
         orient_mode_ = std::clamp<int>(settings.GetInt("orient_mode", BooOrientation::kOff), 0, 2);
         orient_offset_ = BooOrientation::Wrap360(settings.GetInt("orient_offset", 0));
         orient_direction_ = settings.GetInt("orient_dir", 1) < 0 ? -1 : 1;
+        shake_enabled_ = settings.GetInt("shake", 1) != 0;
+    }
+
+    // Called on the main task by the phone app
+    void ChangeShake(int enabled, bool try_now) {
+        if (enabled >= 0) {
+            shake_enabled_ = enabled != 0;
+            Settings settings("display", true);
+            settings.SetInt("shake", enabled);
+        }
+        if (try_now) {
+            OnShaken();
+        }
+    }
+
+    // Main task
+    void OnShaken() {
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if (state == kDeviceStateStarting || state == kDeviceStateUpgrading ||
+            state == kDeviceStateNotifying) {
+            return;
+        }
+        ++shake_count_;
+        power_save_timer_->WakeUp();
+        const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random());
+        display_->PlayGesture(remark.gesture);
+        // In a conversation or without network the gesture has to do
+        app.PlayNotification(
+            BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(remark.text)), "Boo",
+            remark.text, display_->HasFace("shaken") ? "shaken" : remark.emotion);
     }
 
     // Called on the main task by the phone app
@@ -774,18 +827,28 @@ private:
 
     void OrientationTask() {
         BooOrientation::Tracker tracker;
+        BooShakeDetector shake;
         int failures = 0;
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+        for (unsigned round = 0;; round++) {
+            vTaskDelay(pdMS_TO_TICKS(33));
+            int x = 0;
+            int y = 0;
+            int z = 0;
+            const bool measured = ReadAccel(x, y, z);
+            if (measured && shake.Update(x, y, z, esp_timer_get_time() / 1000) && shake_enabled_) {
+                ESP_LOGI(TAG, "Shaken");
+                Application::GetInstance().Schedule([this]() { OnShaken(); });
+            }
+            if (round % 3 != 0) {
+                continue;  // The orientation needs only every 100 ms
+            }
             const int mode = orient_mode_;
             const bool recheck = orient_recheck_.exchange(false);
             if (recheck) {
                 tracker = BooOrientation::Tracker();
             }
             int tilt = -1;
-            int x = 0;
-            int y = 0;
-            if (ReadAccel(x, y)) {
+            if (measured) {
                 failures = 0;
                 tilt = BooOrientation::TiltFromAccel(x, y, orient_offset_, orient_direction_);
                 orient_raw_ = tilt < 0 ? -1 : BooOrientation::RawFromAccel(x, y);
@@ -915,8 +978,9 @@ public:
                          [this](int mode, int direction, bool calibrate) {
                              ChangeOrientation(mode, direction, calibrate);
                          },
+                         [this](int enabled, bool try_now) { ChangeShake(enabled, try_now); },
                          [this]() {
-                             return "\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                             return "\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
                                     "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +

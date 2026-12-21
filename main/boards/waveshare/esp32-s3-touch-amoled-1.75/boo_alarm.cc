@@ -145,7 +145,9 @@ void TakeListFromStartRequest() {
     cJSON_Delete(array);
 }
 
-std::string GetAnnouncementUrl(int id) {
+}  // namespace
+
+std::string BooAlarm::GetServerUrl(const std::string& path) {
     std::string url = LocalServer::GetReachableUrl("local_ota");
     if (url.empty()) {
         url = CONFIG_OTA_URL;
@@ -154,8 +156,10 @@ std::string GetAnnouncementUrl(int id) {
     if (pos == std::string::npos) {
         return "";
     }
-    return url.substr(0, pos) + "boo/ansage?id=" + std::to_string(id);
+    return url.substr(0, pos) + path;
 }
+
+namespace {
 
 // Main task
 void Check() {
@@ -184,7 +188,7 @@ void Check() {
     ESP_LOGI(TAG, "Reminder %d is due", alarm.id);
     if (offline) {
         app.Alert("Erinnerung", alarm.text.c_str(), "bell", Lang::Sounds::OGG_EXCLAMATION);
-    } else if (!app.PlayNotification(GetAnnouncementUrl(alarm.id), "Erinnerung", alarm.text)) {
+    } else if (!app.PlayNotification(BooAlarm::GetServerUrl("boo/ansage?id=" + std::to_string(alarm.id)), "Erinnerung", alarm.text)) {
         return;  // The previous one is still being cleaned up, try again in a second
     }
     std::lock_guard<std::mutex> lock(mutex_);
