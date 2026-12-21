@@ -279,23 +279,30 @@ Applied Apply(const std::string& body) {
     }
     item = cJSON_GetObjectItem(root, "assets_url");
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
-    BooAlarm::SetFromJson(cJSON_GetObjectItem(root, "alarms"));
     const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty() || !wake.empty();
     // Kept beyond root, handled after the state check
     cJSON* finger = cJSON_DetachItemFromObject(root, "finger");
+    cJSON* alarms = cJSON_DetachItemFromObject(root, "alarms");
     cJSON_Delete(root);
 
     auto& app = Application::GetInstance();
     if (app.GetDeviceState() == kDeviceStateUpgrading || app.GetDeviceState() == kDeviceStateStarting) {
+        // As before 2.15: the reminders are taken over even while busy
+        BooAlarm::SetFromJson(alarms);
+        cJSON_Delete(alarms);
         cJSON_Delete(finger);
         return Applied::kBusy;
     }
-    // Runs in the task of the sensor, the answer comes at once
+    // Runs in the task of the sensor, the answer comes at once. If it is refused, nothing of
+    // this request is changed.
     const bool finger_ok = finger == nullptr || BooFinger::HandleCommand(finger);
     cJSON_Delete(finger);
     if (!finger_ok) {
+        cJSON_Delete(alarms);
         return Applied::kBusy;
     }
+    BooAlarm::SetFromJson(alarms);
+    cJSON_Delete(alarms);
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
                   shake, shake_test, boot_mode, wake, assets_url]() {

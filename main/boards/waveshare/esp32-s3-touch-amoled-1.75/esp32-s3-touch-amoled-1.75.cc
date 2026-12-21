@@ -159,7 +159,6 @@ private:
     BooGesture gesture_;
     BooBattery battery_;
     std::atomic<int> shown_battery_ = -1;  // level, plus 1000 while charging
-    bool red_notification_ = false;
 
     // Pictures come in different sizes. Fill the space below the status line, never enlarge.
     void FitRobot() {
@@ -373,27 +372,30 @@ public:
         return collection != nullptr && collection->GetEmojiImage(emotion) != nullptr;
     }
 
-    // Notifications are normally drawn in the theme colour, the unknown finger in red
+    // Notifications are drawn in the theme's text colour (set again every time, because a red
+    // one may have been shown before), the unknown finger in red
     using SpiLcdDisplay::ShowNotification;
     virtual void ShowNotification(const char* notification, int duration_ms) override {
+        ShowNotificationIn(notification, duration_ms, false);
+    }
+
+    void ShowRedNotification(const std::string& text, int duration_ms) {
+        ShowNotificationIn(text.c_str(), duration_ms, true);
+    }
+
+    void ShowNotificationIn(const char* notification, int duration_ms, bool red) {
         {
             DisplayLockGuard lock(this);
+            auto theme = static_cast<LvglTheme*>(current_theme_);
             if (notification_label_ != nullptr) {
-                if (red_notification_) {
+                if (red) {
                     lv_obj_set_style_text_color(notification_label_, lv_color_hex(0xFF4040), 0);
-                } else {
-                    lv_obj_remove_local_style_prop(notification_label_, LV_STYLE_TEXT_COLOR, 0);
+                } else if (theme != nullptr) {
+                    lv_obj_set_style_text_color(notification_label_, theme->text_color(), 0);
                 }
             }
         }
         SpiLcdDisplay::ShowNotification(notification, duration_ms);
-    }
-
-    // Main task
-    void ShowRedNotification(const std::string& text, int duration_ms) {
-        red_notification_ = true;
-        ShowNotification(text.c_str(), duration_ms);
-        red_notification_ = false;
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {

@@ -40,6 +40,7 @@ public:
     bool feature_fail_once = false;    // 07 02 n in the second capture
     bool duplicate = false;            // 27 05 F1
     bool never_lifted = false;         // Sensor waits for ever (to test cancel and silence)
+    bool endless_retries = false;      // Answers "try again" every 5 s for ever
     int identify_match = -1;           // Slot that is "on the sensor", -1 unknown
     bool identify_timeout = false;
     int writes = 0;
@@ -118,6 +119,12 @@ public:
                     break;
                 }
                 Queue(5, Ack({0x00, 0x00, 0x00}));
+                if (endless_retries) {
+                    for (int i = 0; i < 40; i++) {
+                        Queue(5000, Ack({0x07, 0x02, 0x01}));
+                    }
+                    break;
+                }
                 if (never_lifted) {
                     Queue(800, Ack({0x00, 0x01, 0x01}));
                     break;  // ... and nothing more
@@ -312,6 +319,12 @@ static void TestAbsent() {
     // Short: the board does nothing more after this
     CHECK(sim.now <= kProbeTries * kProbeTimeoutMs);
     printf("absent: %d handshakes, %lld ms\n", sim.writes, (long long)sim.now);
+    SimSensor warm;
+    warm.present = false;
+    Core core2(warm);
+    CHECK(!core2.Probe(kProbeTriesWarm, kProbeTimeoutWarmMs));
+    CHECK(warm.writes == kProbeTriesWarm);
+    CHECK(warm.now <= kProbeTriesWarm * kProbeTimeoutWarmMs);
 }
 
 static void TestPresent() {
@@ -388,6 +401,14 @@ static void TestEnrollCancelAndSilence() {
     r = core2.Enroll(2, kEnrollCount, nullptr, nullptr);
     CHECK(r.state == EnrollState::kFail && r.msg == "Zeit abgelaufen");
     CHECK(sim2.now >= kEnrollSilenceMs && sim2.now < kEnrollSilenceMs + 5000);
+    // Answers keep coming but it never ends: total limit
+    SimSensor sim4;
+    sim4.endless_retries = true;
+    Core core4(sim4);
+    r = core4.Enroll(2, kEnrollCount, nullptr, nullptr);
+    CHECK(r.state == EnrollState::kFail && r.msg == "Zeit abgelaufen");
+    CHECK(sim4.now >= kEnrollTotalMs && sim4.now < kEnrollTotalMs + 3000);
+    CHECK(sim4.last_command[9] == kCmdCancel);
     // Sensor gone in the middle: no first answer
     SimSensor sim3;
     sim3.present = false;
@@ -404,6 +425,12 @@ static void TestIdentify() {
     Core core(sim);
     auto r = core.Identify();
     CHECK(r.kind == IdentifyResult::kMatch && r.id == 3 && r.score == 120);
+    CHECK(sim.last_command[10] == kIdentifyLevel);
+    // Cancelled (an enrollment comes): nothing reported, sensor stopped
+    int polls = 0;
+    r = core.Identify([&] { return ++polls > 1; });
+    CHECK(r.kind == IdentifyResult::kNothing);
+    CHECK(sim.last_command[9] == kCmdCancel);
     sim.identify_match = -1;
     r = core.Identify();
     CHECK(r.kind == IdentifyResult::kUnknown);

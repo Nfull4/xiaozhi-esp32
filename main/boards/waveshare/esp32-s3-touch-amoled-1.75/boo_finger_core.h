@@ -33,8 +33,11 @@
 // Unbestaetigt (Konstanten unten):
 //  - Ob ein schlafendes Modul (MCU_3.3V bleibt an) auf UART aufwacht. Boo schickt deshalb vor
 //    jedem Befehl einige Handshakes (kWakeTries).
-//  - Die Bedeutung der "Stufe" bei PS_AutoIdentify (kIdentifyLevel; M5Stack nutzt 0..1).
-//  - Die interne Zeitgrenze der Auto-Befehle (Boo bricht nach kEnrollSilenceMs selbst ab).
+//  - Die "Stufe" bei PS_AutoIdentify (kIdentifyLevel): das Handbuch nennt dort nur "Score level"
+//    ohne Wertebereich; der Systemparameter ScoreLevel hat 28 Stufen (1..28), ab Werk 0x12 = 18.
+//    Boo nimmt deshalb 18. (M5Stack laesst bei seinem Modul nur 0..1 zu.)
+//  - Die interne Zeitgrenze der Auto-Befehle (Boo bricht nach kEnrollSilenceMs ohne Antwort
+//    bzw. kEnrollTotalMs insgesamt selbst ab).
 //  - Speziell fuer den ZW0922 gibt es kein eigenes Protokollhandbuch, er gehoert laut Hi-Link
 //    zur selben Familie.
 
@@ -93,12 +96,17 @@ constexpr int kEnrollCount = 4;  // Captures per finger
 // stored; finger has to be lifted between captures, report every step, LED stays as set by Boo
 constexpr uint16_t kEnrollFlags = (1 << 3) | (1 << 4);
 constexpr uint16_t kIdentifyFlags = 0x0000;
-constexpr uint8_t kIdentifyLevel = 0;  // unbestaetigt, siehe oben
+constexpr uint8_t kIdentifyLevel = 18;  // unbestaetigt, siehe oben
+// After power on the sensor is awake. After a restart or deep sleep it may still sleep from
+// before (its supply stays on), so try longer then.
 constexpr int kProbeTries = 3;
 constexpr int kProbeTimeoutMs = 150;
+constexpr int kProbeTriesWarm = 8;
+constexpr int kProbeTimeoutWarmMs = 200;
 constexpr int kWakeTries = 4;  // unbestaetigt, siehe oben
 constexpr int kReplyTimeoutMs = 300;
 constexpr int kEnrollSilenceMs = 60000;
+constexpr int kEnrollTotalMs = 100000;  // The server gives up after 120 s
 constexpr int kIdentifyTimeoutMs = 12000;
 constexpr int kCancelTimeoutMs = 1000;
 
@@ -428,9 +436,9 @@ public:
     }
 
     // Is a sensor there? Short, so that Boo starts as fast as without one.
-    bool Probe() {
-        for (int i = 0; i < kProbeTries; i++) {
-            if (Command(kCmdHandShake, {}, nullptr, kProbeTimeoutMs) == kOk) {
+    bool Probe(int tries = kProbeTries, int timeout_ms = kProbeTimeoutMs) {
+        for (int i = 0; i < tries; i++) {
+            if (Command(kCmdHandShake, {}, nullptr, timeout_ms) == kOk) {
                 return true;
             }
         }
@@ -499,11 +507,17 @@ public:
                               static_cast<uint8_t>(of), static_cast<uint8_t>(kEnrollFlags >> 8),
                               static_cast<uint8_t>(kEnrollFlags & 0xFF)});
         int64_t last_answer = link_.NowMs();
+        const int64_t give_up = last_answer + kEnrollTotalMs;
         bool first = true;
         while (true) {
             if (cancelled && cancelled()) {
                 StopAuto();
                 tracker.Fail("Abgebrochen");
+                break;
+            }
+            if (link_.NowMs() >= give_up) {
+                StopAuto();
+                tracker.Fail("Zeit abgelaufen");
                 break;
             }
             Packet packet;

@@ -10,7 +10,9 @@
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <driver/uart.h>
+#include <esp_attr.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -47,6 +49,14 @@ constexpr int kBaud = 57600;
 constexpr int kShowResultMs = 1500;
 constexpr int kTouchQuietMs = 1500;     // Touches right after an identification are ignored
 constexpr size_t kMaxAudioBytes = 128 * 1024;
+constexpr int kSleepRetryMs = 45000;  // After 3 failed PS_Sleep in a row
+// A sensor that was there before the restart may still be asleep: look again later
+constexpr int kLateProbes = 10;
+constexpr int kLateProbeMs = 30000;
+constexpr uint32_t kPresentMagic = 0xF1A9E201;
+
+// Kept over restarts and deep sleep, random after power on (cleared then)
+RTC_NOINIT_ATTR uint32_t rtc_present_magic_;
 
 enum class CmdType : uint8_t { kTouch, kEnroll, kCancel, kDelete, kClear };
 struct Cmd {
@@ -152,11 +162,23 @@ void RefreshIds() {
     }
 }
 
+// Waits, but stops at once when an enrollment was requested
+void ShowResultDelay() {
+    for (int i = 0; i < kShowResultMs / 100 && !enrolling_; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 void DoIdentify() {
     identifying_ = true;
+    if (enrolling_) {
+        identifying_ = false;
+        return;  // An enrollment is waiting in the queue, it has the sensor
+    }
     WakeSensor();
     core_.Led(kLedBreathe, kBlue);
-    const IdentifyResult result = core_.Identify();
+    // An enroll command cancels the identification (PS_Cancel), then the enrollment starts
+    const IdentifyResult result = core_.Identify([]() { return enrolling_.load(); });
     if (result.kind == IdentifyResult::kMatch || result.kind == IdentifyResult::kUnknown) {
         const bool ok = result.kind == IdentifyResult::kMatch;
         ESP_LOGI(TAG, "Finger %d, %s, score %d", result.id, ok ? "known" : "unknown",
@@ -170,7 +192,7 @@ void DoIdentify() {
         if (callbacks_.identified) {
             callbacks_.identified(ok ? result.id : -1, ok, result.score);
         }
-        vTaskDelay(pdMS_TO_TICKS(kShowResultMs));
+        ShowResultDelay();
     } else if (result.kind == IdentifyResult::kError) {
         ESP_LOGW(TAG, "Identification failed");
     }
@@ -213,9 +235,9 @@ void DoEnroll(int slot) {
     ESP_LOGI(TAG, "Enroll slot %d: %s %s", slot, StateName(result.state), result.msg.c_str());
     core_.Led(kLedOn, result.state == EnrollState::kDone ? kGreen : kRed);
     RefreshIds();
-    vTaskDelay(pdMS_TO_TICKS(kShowResultMs));
+    enrolling_ = false;  // The next enrollment may come at once
+    ShowResultDelay();
     core_.Led(kLedOff, 0);
-    enrolling_ = false;
 }
 
 void OnWakePin(void*) {
@@ -246,7 +268,25 @@ void Task(void* arg) {
             vTaskDelay(pdMS_TO_TICKS(300 - uptime_ms));
         }
     }
-    if (!uart_ok || !core_.Probe()) {
+    if (esp_reset_reason() == ESP_RST_POWERON) {
+        rtc_present_magic_ = 0;
+    }
+    // After power on the sensor is awake and answers at once. After a restart or deep sleep it
+    // may still sleep from before, so try longer; all of it in this task, the start goes on.
+    const bool warm = esp_reset_reason() != ESP_RST_POWERON || woke_by_finger;
+    auto probe = [warm]() {
+        return warm ? core_.Probe(kProbeTriesWarm, kProbeTimeoutWarmMs) : core_.Probe();
+    };
+    bool found = uart_ok && probe();
+    if (!found && uart_ok && rtc_present_magic_ == kPresentMagic) {
+        ESP_LOGW(TAG, "Sensor was there before the restart, looking again later");
+        for (int i = 0; i < kLateProbes && !found; i++) {
+            vTaskDelay(pdMS_TO_TICKS(kLateProbeMs));
+            found = core_.Probe(kProbeTriesWarm, kProbeTimeoutWarmMs);
+        }
+    }
+    rtc_present_magic_ = found ? kPresentMagic : 0;
+    if (!found) {
         ESP_LOGI(TAG, "No fingerprint sensor");
         uart_driver_delete(kPort);
         gpio_reset_pin(kTxPin);
@@ -283,36 +323,44 @@ void Task(void* arg) {
     }
     core_.Led(kLedOff, 0);
     int sleep_failures = 0;
+    int64_t next_sleep_ms = 0;
     int64_t quiet_until_ms = 0;
     while (true) {
-        // Only an asleep sensor reports touches on the WAKEUP pin
-        if (!asleep_ && sleep_failures < 3 && uxQueueMessagesWaiting(queue_) == 0) {
+        // Only an asleep sensor reports touches on the WAKEUP pin. After 3 failures in a row
+        // try again every kSleepRetryMs.
+        if (!asleep_ && uxQueueMessagesWaiting(queue_) == 0 && link_.NowMs() >= next_sleep_ms) {
             if (core_.Sleep() == kOk) {
                 asleep_ = true;
                 sleep_failures = 0;
-            } else if (++sleep_failures == 3) {
-                ESP_LOGW(TAG, "Sensor does not go to sleep, touches will not wake Boo");
+                next_sleep_ms = 0;
+            } else if (++sleep_failures >= 3) {
+                if (sleep_failures == 3) {
+                    ESP_LOGW(TAG, "Sensor does not go to sleep, trying again later");
+                }
+                next_sleep_ms = link_.NowMs() + kSleepRetryMs;
             }
         }
         const TickType_t wait =
-            asleep_ || sleep_failures >= 3 ? portMAX_DELAY : pdMS_TO_TICKS(2000);
+            asleep_ ? portMAX_DELAY : pdMS_TO_TICKS(sleep_failures >= 3 ? kSleepRetryMs : 2000);
         Cmd cmd;
         if (xQueueReceive(queue_, &cmd, wait) != pdTRUE) {
             continue;
         }
         switch (cmd.type) {
             case CmdType::kTouch:
-                if (link_.NowMs() < quiet_until_ms) {
+                if (link_.NowMs() < quiet_until_ms || enrolling_) {
                     break;
                 }
                 DoIdentify();
                 quiet_until_ms = link_.NowMs() + kTouchQuietMs;
                 sleep_failures = 0;
+                next_sleep_ms = 0;
                 break;
             case CmdType::kEnroll:
                 DoEnroll(cmd.arg);
                 quiet_until_ms = link_.NowMs() + kTouchQuietMs;
                 sleep_failures = 0;
+                next_sleep_ms = 0;
                 break;
             case CmdType::kDelete:
             case CmdType::kClear: {
@@ -323,6 +371,7 @@ void Task(void* arg) {
                          cmd.arg, result);
                 RefreshIds();
                 sleep_failures = 0;
+                next_sleep_ms = 0;
                 break;
             }
             case CmdType::kCancel:
