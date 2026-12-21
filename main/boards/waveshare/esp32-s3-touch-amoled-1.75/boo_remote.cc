@@ -98,7 +98,7 @@ esp_err_t HandlePicture(httpd_req_t* req) {
     };
     auto job = std::make_shared<Job>();
     Application::GetInstance().Schedule([job]() {
-        auto display = dynamic_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
+        auto display = static_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
         job->ok = display != nullptr && display->SnapshotToJpeg(job->jpeg, 85);
         xSemaphoreGive(job->done);
     });
