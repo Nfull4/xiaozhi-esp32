@@ -11,6 +11,7 @@
 #include <cJSON.h>
 
 #include <algorithm>
+#include <cstring>
 
 #define TAG "CustomWakeWord"
 
@@ -166,7 +167,13 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
-        esp_mn_commands_add(i + 1, commands_[i].command.c_str());
+        const char* command = commands_[i].command.c_str();
+        if (strstr(mn_name_, "mn7_en") != nullptr) {
+            // Recognizes phonemes. Without them set_speech_commands() crashes
+            esp_mn_commands_phoneme_add(i + 1, command, command);
+        } else {
+            esp_mn_commands_add(i + 1, command);
+        }
     }
     esp_mn_commands_update();
     
