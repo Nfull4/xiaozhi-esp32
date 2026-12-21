@@ -14,8 +14,8 @@ on:
         description: "Sprache (Locale unter main/assets/locales, z.B. de-DE)"
         default: "de-DE"
       ota_url:
-        description: "OTA-URL (leer = Standard, kann am Geraet gesetzt werden)"
-        default: ""
+        description: "OTA-URL des eigenen Servers, z.B. https://NAME.ts.net/xiaozhi/ota/ (Pflicht)"
+        required: true
 
 permissions:
   contents: write
@@ -64,20 +64,25 @@ jobs:
           echo "--- build.py Hilfe ---"
           python3 scripts/build.py --help || true
 
-      - name: Optionale OTA-URL in sdkconfig.defaults setzen
+      - name: OTA-URL in sdkconfig.defaults setzen
+        env:
+          OTA_URL: ${{ inputs.ota_url }}
         run: |
-          touch sdkconfig.defaults
-          if [ -n "${{ inputs.ota_url }}" ]; then
-            echo "CONFIG_OTA_URL=\"${{ inputs.ota_url }}\"" >> sdkconfig.defaults
+          # Ohne eigene Adresse landet Boo unterwegs in der xiaozhi.me-Cloud
+          if ! [[ "$OTA_URL" =~ ^https://[A-Za-z0-9.-]+/xiaozhi/ota/$ ]] || [[ "$OTA_URL" == *tenclass* ]]; then
+            echo "::error::ota_url fehlt oder ist ungueltig (erwartet https://NAME/xiaozhi/ota/)"
+            exit 1
           fi
-          tail -5 sdkconfig.defaults
+          echo "CONFIG_OTA_URL=\"$OTA_URL\"" >> sdkconfig.defaults
 
       - name: Firmware bauen
         run: |
           . $HOME/esp-idf/export.sh
           python3 scripts/build.py "${{ inputs.board_dir }}" --name "${{ inputs.variant_name }}" --language "${{ inputs.language }}"
 
-      - name: Ergebnis pruefen (Board + Sprache)
+      - name: Ergebnis pruefen (Board + Sprache + Serveradresse)
+        env:
+          OTA_URL: ${{ inputs.ota_url }}
         run: |
           BIN=$(find . -name merged-binary.bin -not -path "./managed_components/*" | head -1)
           echo "Datei: $BIN"
@@ -90,6 +95,10 @@ jobs:
           print("Deutsch (Zuhoeren):", has("Zuh\u00f6ren"))
           cn = [s for s in ("\u8046\u542c\u4e2d", "\u5f85\u547d") if has(s)]
           print("Chinesische Display-Texte:", bool(cn))
+          eigene, cloud = has(os.environ["OTA_URL"]), has("api.tenclass.net")
+          print("Eigene Serveradresse:", eigene, "| xiaozhi.me-Cloud:", cloud)
+          if not eigene or cloud or cn or not has("Zuh\u00f6ren"):
+              raise SystemExit("Firmware wird nicht ausgeliefert: Adresse oder Sprache falsch")
           PY
 
       - name: App-Teil im Branch firmware-out ablegen
