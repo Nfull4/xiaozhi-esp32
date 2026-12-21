@@ -72,8 +72,6 @@ public:
         WriteReg(0x18, ReadReg(0x18) | 0x0A); // bit 3: fuel gauge, bit 1: cell charging
     }
 
-    void DisableMicPower() { WriteReg(0x90, 0x00); }  // Switched on again at every start
-
     bool HasBattery() {
         TryReadReg(0x00, power_status_);
         return (power_status_ & 0x08) != 0;
@@ -437,13 +435,25 @@ private:
 
     [[noreturn]] void DeepSleep(int64_t seconds) {
         ESP_LOGI(TAG, "Sleeping for %lld s until the next reminder", seconds);
+        // Never stay stuck half switched off: start again if the sleep is not reached
+        esp_timer_create_args_t args = {};
+        args.callback = [](void*) { esp_restart(); };
+        args.name = "sleep_guard";
+        esp_timer_handle_t guard = nullptr;
+        if (esp_timer_create(&args, &guard) == ESP_OK) {
+            esp_timer_start_once(guard, 10 * 1000000ULL);
+        }
+        BooAlarm::SaveSleepStage(1);
         auto codec = GetAudioCodec();
         codec->EnableInput(false);
         codec->EnableOutput(false);
+        BooAlarm::SaveSleepStage(2);
         esp_wifi_stop();
+        BooAlarm::SaveSleepStage(3);
         DisplayLockGuard lock(display_);
         esp_lcd_panel_disp_on_off(panel_, false);
-        pmic_->DisableMicPower();
+        // The LDO of the audio chips stays on: they share the I2C bus with the power chip and
+        // would block it without supply, so that the next start could not reach the power chip.
         gpio_set_level(PIN_NUM_TOUCH_RST, 0);
         gpio_hold_en(PIN_NUM_TOUCH_RST);
 
@@ -464,6 +474,7 @@ private:
             esp_sleep_enable_ext1_wakeup(1ULL << kPowerButton, ESP_EXT1_WAKEUP_ANY_HIGH);
         }
 #endif
+        BooAlarm::SaveSleepStage(4);
         esp_deep_sleep_start();
     }
 

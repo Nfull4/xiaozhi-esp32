@@ -239,9 +239,16 @@ int64_t BooAlarm::SecondsToNext() {
     return at == 0 || Now() < kClockValid ? std::numeric_limits<int64_t>::max() : at - Now();
 }
 
+void BooAlarm::SaveSleepStage(int stage) {
+    Settings settings("boo_alarm", true);
+    settings.SetInt("stage", stage);
+}
+
 std::string BooAlarm::GetStatusJson() {
+    const int stage = Settings("boo_alarm", false).GetInt("stage", 0);
     const int64_t next = SecondsToNext();
     std::lock_guard<std::mutex> lock(mutex_);
     return "{\"count\":" + std::to_string(list_.alarms().size()) + ",\"next\":" +
-           (next == std::numeric_limits<int64_t>::max() ? "null" : std::to_string(next)) + "}";
+           (next == std::numeric_limits<int64_t>::max() ? "null" : std::to_string(next)) +
+           ",\"stage\":" + std::to_string(stage) + ",\"clock\":" + std::to_string(Now()) + "}";
 }

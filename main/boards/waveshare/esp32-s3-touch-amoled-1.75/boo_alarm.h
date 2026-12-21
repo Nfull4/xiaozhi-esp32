@@ -19,7 +19,10 @@ void SetFromJson(const cJSON* list);
 // Seconds until the next reminder, negative if it is overdue, INT64_MAX if there is none
 int64_t SecondsToNext();
 
-// {"count":1,"next":60} for the status answer
+// How far switching off for a reminder got: 1 audio, 2 Wi-Fi, 3 display, 4 asleep
+void SaveSleepStage(int stage);
+
+// {"count":1,"next":60,"stage":4,"clock":1797870000} for the status answer
 std::string GetStatusJson();
 }  // namespace BooAlarm
 
