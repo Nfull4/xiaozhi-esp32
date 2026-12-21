@@ -26,7 +26,8 @@ public:
     ~NotifyPlayer();
 
     bool Start(std::string audio_url, std::vector<NotifySubtitle> subtitles, uint32_t playback_id,
-               SubtitleCallback subtitle_callback, FinishedCallback finished_callback);
+               SubtitleCallback subtitle_callback, FinishedCallback finished_callback,
+               bool send_identity = false);
     void Stop();
     void OnPlaybackProgress(uint32_t playback_id, uint32_t media_position_ms);
     void OnPlaybackDrained();
@@ -47,6 +48,7 @@ private:
     uint32_t underrun_count_ = 0;
     size_t next_subtitle_index_ = 0;
     bool active_ = false;
+    bool send_identity_ = false;  // Own server only: it checks who asks
     bool worker_running_ = false;
     bool cancelled_ = false;
     bool http_finished_ = false;

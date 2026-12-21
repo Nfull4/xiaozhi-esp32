@@ -745,6 +745,10 @@ void Application::InitializeProtocol() {
                     ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
                 }
             }
+        } else if (strcmp(type->valuestring, "alarms") == 0) {
+            if (alarms_handler_) {
+                alarms_handler_(cJSON_GetObjectItem(root, "alarms"));
+            }
         } else if (strcmp(type->valuestring, "alert") == 0) {
             auto status = cJSON_GetObjectItem(root, "status");
             auto message = cJSON_GetObjectItem(root, "message");
@@ -1274,7 +1278,22 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+bool Application::PlayNotification(const std::string& audio_url, const std::string& title,
+                                   const std::string& text) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        return false;
+    }
+    notification_title_ = title;
+    notification_text_ = text;
+    StartNotification(audio_url, {{.start_ms = 0, .text = text}}, true);
+    return true;
+}
+
+void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                                    bool own_server) {
+    if (!own_server) {
+        notification_text_.clear();
+    }
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
@@ -1312,11 +1331,12 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         },
         [this](uint32_t id, bool success) {
             Schedule([this, id, success]() { HandleNotificationFinished(id, success); });
-        });
+        },
+        own_server);
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
-        StopNotification();
+        HandleNotificationFinished(playback_id, false);
     }
 }
 
@@ -1338,6 +1358,11 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
     StopNotification();
+    if (!success && !notification_text_.empty()) {
+        Alert(notification_title_.c_str(), notification_text_.c_str(), "bell",
+              Lang::Sounds::OGG_EXCLAMATION);
+    }
+    notification_text_.clear();
 }
 
 void Application::Schedule(std::function<void()>&& callback) {

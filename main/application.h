@@ -125,6 +125,17 @@ public:
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
+    /**
+     * Play an announcement of the own server while the device is idle, main task only.
+     * If the audio cannot be loaded, title and text are shown with a sound instead.
+     * Returns false if the device is busy.
+     */
+    bool PlayNotification(const std::string& audio_url, const std::string& title,
+                          const std::string& text);
+    /** Receives the "alarms" array of the server; called on the network task */
+    void SetAlarmsHandler(std::function<void(const cJSON*)> handler) {
+        alarms_handler_ = std::move(handler);
+    }
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -152,6 +163,9 @@ private:
     AudioService audio_service_;
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
+    std::string notification_title_;
+    std::string notification_text_;  // Shown if the audio fails
+    std::function<void(const cJSON*)> alarms_handler_;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
@@ -186,7 +200,8 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                           bool own_server = false);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 

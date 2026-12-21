@@ -2,6 +2,7 @@
 
 #include "application.h"
 #include "audio_codec.h"
+#include "boo_alarm.h"
 #include "backlight.h"
 #include "board.h"
 #include "settings.h"
@@ -21,7 +22,7 @@
 
 namespace {
 constexpr int kPort = 8090;
-constexpr int kMaxBody = 512;
+constexpr int kMaxBody = 4096;
 
 std::function<void()> wake_up_;
 std::function<std::string()> extra_status_;
@@ -73,7 +74,7 @@ esp_err_t HandleStatus(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "reboot":true}. 0 minutes switches the step off.
+// "alarms":[...],"reboot":true}. 0 minutes switches the step off.
 esp_err_t HandleSet(httpd_req_t* req) {
     if (!IsAuthorized(req)) {
         return Reject(req, "403 Forbidden");
@@ -110,6 +111,7 @@ esp_err_t HandleSet(httpd_req_t* req) {
     const bool orient_calibrate = cJSON_IsTrue(cJSON_GetObjectItem(root, "orient_calibrate"));
     item = cJSON_GetObjectItem(root, "assets_url");
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
+    BooAlarm::SetFromJson(cJSON_GetObjectItem(root, "alarms"));
     const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty();
     cJSON_Delete(root);
 

@@ -10,6 +10,7 @@
 #include "board.h"
 #include "http.h"
 #include "ogg_demuxer.h"
+#include "system_info.h"
 
 namespace {
 constexpr int kHttpTimeoutMs = 5000;
@@ -29,7 +30,7 @@ NotifyPlayer::~NotifyPlayer() { Stop(); }
 
 bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subtitles,
                          uint32_t playback_id, SubtitleCallback subtitle_callback,
-                         FinishedCallback finished_callback) {
+                         FinishedCallback finished_callback, bool send_identity) {
     if (playback_id == 0 || !IsSupportedUrl(audio_url)) {
         return false;
     }
@@ -53,6 +54,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         last_playback_position_ms_ = 0;
         underrun_count_ = 0;
         next_subtitle_index_ = 0;
+        send_identity_ = send_identity;
         active_ = true;
         worker_running_ = true;
         cancelled_ = false;
@@ -174,8 +176,10 @@ void NotifyPlayer::WorkerEntry(void* arg) {
 void NotifyPlayer::WorkerTask() {
     std::string audio_url;
     uint32_t playback_id = 0;
+    bool send_identity = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        send_identity = send_identity_;
         audio_url = audio_url_;
         playback_id = playback_id_;
     }
@@ -183,7 +187,12 @@ void NotifyPlayer::WorkerTask() {
     bool success = false;
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (http) {
-        http->SetTimeout(kHttpTimeoutMs);
+        // The own server creates the speech while the device waits
+        http->SetTimeout(send_identity ? 25000 : kHttpTimeoutMs);
+        if (send_identity) {
+            http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+            http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+        }
         http->SetHeader("Accept", "audio/ogg, application/ogg");
         http->SetHeader("Accept-Encoding", "identity");
         auto opened = http->Open("GET", audio_url);

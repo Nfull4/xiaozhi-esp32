@@ -14,6 +14,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
+#include <esp_sleep.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_lcd_panel_vendor.h>
@@ -21,6 +22,8 @@
 #include <atomic>
 #include <iterator>
 #include <driver/i2c_master.h>
+#include <driver/rtc_io.h>
+#include "boo_alarm.h"
 #include "boo_orientation.h"
 #include "boo_remote.h"
 #include <driver/spi_master.h>
@@ -68,6 +71,8 @@ public:
         WriteReg(0x30, ReadReg(0x30) | 0x01); // battery voltage ADC
         WriteReg(0x18, ReadReg(0x18) | 0x0A); // bit 3: fuel gauge, bit 1: cell charging
     }
+
+    void DisableMicPower() { WriteReg(0x90, 0x00); }  // Switched on again at every start
 
     bool HasBattery() {
         TryReadReg(0x00, power_status_);
@@ -373,6 +378,7 @@ private:
     Button boot_button_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
+    esp_lcd_panel_handle_t panel_ = nullptr;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
@@ -401,9 +407,64 @@ private:
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness(); });
-        power_save_timer_->OnShutdownRequest([this](){ 
-            pmic_->PowerOff(); });
+        power_save_timer_->OnShutdownRequest([this]() { RequestPowerDown(); });
         power_save_timer_->SetEnabled(true);
+    }
+
+    void RequestPowerDown() {
+        Application::GetInstance().Schedule([this]() { PowerDown(); });
+    }
+
+    // Switch off, but come back in time for the next reminder. Main task.
+    void PowerDown() {
+        constexpr int64_t kStayAwakeSeconds = 120;
+        constexpr int64_t kStartSeconds = 45;  // Start, Wi-Fi and server answer
+        constexpr int kMinBatteryPercent = 8;
+        const int64_t seconds = BooAlarm::SecondsToNext();
+        if (seconds <= kStayAwakeSeconds) {
+            power_save_timer_->WakeUp();  // Rearms the request
+            return;
+        }
+        if (seconds > 14 * 86400 || pmic_->GetLevel() < kMinBatteryPercent) {
+            pmic_->PowerOff();
+            return;
+        }
+        // The sleep clock is inaccurate, so wake up early. If that is much too early, the device
+        // simply goes back to sleep after the usual time.
+        const int64_t early = kStartSeconds + std::min<int64_t>(seconds / 50, 1200);
+        DeepSleep(std::max<int64_t>(seconds - early, 30));
+    }
+
+    [[noreturn]] void DeepSleep(int64_t seconds) {
+        ESP_LOGI(TAG, "Sleeping for %lld s until the next reminder", seconds);
+        auto codec = GetAudioCodec();
+        codec->EnableInput(false);
+        codec->EnableOutput(false);
+        esp_wifi_stop();
+        DisplayLockGuard lock(display_);
+        esp_lcd_panel_disp_on_off(panel_, false);
+        pmic_->DisableMicPower();
+        gpio_set_level(PIN_NUM_TOUCH_RST, 0);
+        gpio_hold_en(PIN_NUM_TOUCH_RST);
+
+        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(seconds * 1000000ULL));
+        rtc_gpio_pullup_en(BOOT_BUTTON_GPIO);
+        rtc_gpio_pulldown_dis(BOOT_BUTTON_GPIO);
+        esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+        esp_sleep_enable_ext0_wakeup(BOOT_BUTTON_GPIO, 0);
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+        // The power button reads high while pressed
+        constexpr gpio_num_t kPowerButton = GPIO_NUM_3;
+        rtc_gpio_init(kPowerButton);
+        rtc_gpio_set_direction(kPowerButton, RTC_GPIO_MODE_INPUT_ONLY);
+        rtc_gpio_pullup_dis(kPowerButton);
+        rtc_gpio_pulldown_en(kPowerButton);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (rtc_gpio_get_level(kPowerButton) == 0) {
+            esp_sleep_enable_ext1_wakeup(1ULL << kPowerButton, ESP_EXT1_WAKEUP_ANY_HIGH);
+        }
+#endif
+        esp_deep_sleep_start();
     }
 
     // Zurueck ins bekannte WLAN (z. B. Handy-Hotspot), statt im Einrichtungsmodus zu bleiben
@@ -434,7 +495,7 @@ private:
         ++offline_checks_;
         if (offline_checks_ >= 20 && pmic_->IsDischarging()) {
             ESP_LOGW(TAG, "No network for 10 minutes, powering off");
-            pmic_->PowerOff();
+            RequestPowerDown();
         } else if (offline_checks_ % (offline_checks_ <= 20 ? 4 : 20) == 0) {
             RetryKnownWifi();
         }
@@ -548,6 +609,7 @@ private:
         panel_config.bits_per_pixel = 16;
         panel_config.vendor_config = (void* )&vendor_config;
         ESP_ERROR_CHECK(esp_lcd_new_panel_co5300(panel_io, &panel_config, &panel));
+        panel_ = panel;
         esp_lcd_panel_set_gap(panel, 0x06, 0);
         esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
@@ -569,6 +631,7 @@ private:
         rst_config.pin_bit_mask = BIT64(PIN_NUM_TOUCH_RST);
         rst_config.mode = GPIO_MODE_OUTPUT;
         ESP_ERROR_CHECK(gpio_config(&rst_config));
+        gpio_hold_dis(PIN_NUM_TOUCH_RST);  // Held during deep sleep
         ResetTouch();
 
         i2c_device_config_t device_config = {};
@@ -835,12 +898,14 @@ public:
     virtual void StartNetwork() override {
         WifiBoard::StartNetwork();
         InitializeOrientation();
+        Application::GetInstance().SetAlarmsHandler(BooAlarm::SetFromJson);
+        BooAlarm::Start([this]() { power_save_timer_->WakeUp(); });
         BooRemote::Start([this]() { power_save_timer_->WakeUp(); },
                          [this](int mode, int direction, bool calibrate) {
                              ChangeOrientation(mode, direction, calibrate);
                          },
                          [this]() {
-                             return "\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                             return "\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
                                     "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +

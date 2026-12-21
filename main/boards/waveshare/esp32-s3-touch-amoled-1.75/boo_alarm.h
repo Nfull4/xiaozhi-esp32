@@ -1,0 +1,26 @@
+#ifndef BOO_ALARM_H
+#define BOO_ALARM_H
+
+#include <cJSON.h>
+#include <cstdint>
+#include <functional>
+#include <string>
+
+// Reminders and timers. The server hands out the list, the device keeps it in NVS and rings by
+// itself, so it also works away from home and after the device has switched itself off.
+namespace BooAlarm {
+// wake_up is called on the main task before a reminder rings
+void Start(std::function<void()> wake_up);
+
+// Takes over the list of the server: [{"id":1,"in":60,"text":"...","rep":"d|w|7"}], "in" is
+// the number of seconds from now. May be called from any task.
+void SetFromJson(const cJSON* list);
+
+// Seconds until the next reminder, negative if it is overdue, INT64_MAX if there is none
+int64_t SecondsToNext();
+
+// {"count":1,"next":60} for the status answer
+std::string GetStatusJson();
+}  // namespace BooAlarm
+
+#endif  // BOO_ALARM_H
