@@ -3,6 +3,7 @@
 #include "application.h"
 #include "audio_codec.h"
 #include "boo_alarm.h"
+#include "boo_finger.h"
 #include "backlight.h"
 #include "assets.h"
 #include "board.h"
@@ -197,7 +198,9 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
 // "boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"shake":0|1,"shake_test":true,
-//"alarms":[...],"reboot":true}. 0 minutes switches the step off.
+//"alarms":[...],"finger":{"enroll":3}|{"cancel":true}|{"delete":3}|{"clear":true},"reboot":true}.
+// 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
+// running, invalid slot) is answered with 409 and nothing else is changed.
 enum class Applied { kInvalid, kBusy, kOk, kOkReboot };
 Applied Apply(const std::string& body);
 
@@ -278,10 +281,19 @@ Applied Apply(const std::string& body) {
     const std::string assets_url = cJSON_IsString(item) ? item->valuestring : "";
     BooAlarm::SetFromJson(cJSON_GetObjectItem(root, "alarms"));
     const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "reboot")) || !assets_url.empty() || !wake.empty();
+    // Kept beyond root, handled after the state check
+    cJSON* finger = cJSON_DetachItemFromObject(root, "finger");
     cJSON_Delete(root);
 
     auto& app = Application::GetInstance();
     if (app.GetDeviceState() == kDeviceStateUpgrading || app.GetDeviceState() == kDeviceStateStarting) {
+        cJSON_Delete(finger);
+        return Applied::kBusy;
+    }
+    // Runs in the task of the sensor, the answer comes at once
+    const bool finger_ok = finger == nullptr || BooFinger::HandleCommand(finger);
+    cJSON_Delete(finger);
+    if (!finger_ok) {
         return Applied::kBusy;
     }
     // Settings are written on the main task like all other changes

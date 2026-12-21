@@ -27,6 +27,7 @@
 #include <driver/rtc_io.h>
 #include "boo_alarm.h"
 #include "boo_battery.h"
+#include "boo_finger.h"
 #include "boo_gesture.h"
 #include "boo_orientation.h"
 #include "boo_remarks.h"
@@ -158,6 +159,7 @@ private:
     BooGesture gesture_;
     BooBattery battery_;
     std::atomic<int> shown_battery_ = -1;  // level, plus 1000 while charging
+    bool red_notification_ = false;
 
     // Pictures come in different sizes. Fill the space below the status line, never enlarge.
     void FitRobot() {
@@ -371,6 +373,29 @@ public:
         return collection != nullptr && collection->GetEmojiImage(emotion) != nullptr;
     }
 
+    // Notifications are normally drawn in the theme colour, the unknown finger in red
+    using SpiLcdDisplay::ShowNotification;
+    virtual void ShowNotification(const char* notification, int duration_ms) override {
+        {
+            DisplayLockGuard lock(this);
+            if (notification_label_ != nullptr) {
+                if (red_notification_) {
+                    lv_obj_set_style_text_color(notification_label_, lv_color_hex(0xFF4040), 0);
+                } else {
+                    lv_obj_remove_local_style_prop(notification_label_, LV_STYLE_TEXT_COLOR, 0);
+                }
+            }
+        }
+        SpiLcdDisplay::ShowNotification(notification, duration_ms);
+    }
+
+    // Main task
+    void ShowRedNotification(const std::string& text, int duration_ms) {
+        red_notification_ = true;
+        ShowNotification(text.c_str(), duration_ms);
+        red_notification_ = false;
+    }
+
     virtual void SetChatMessage(const char* role, const char* content) override {
         SpiLcdDisplay::SetChatMessage(role, content);
         DisplayLockGuard lock(this);
@@ -456,6 +481,12 @@ private:
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
+    // Fingerprint: report to the server once the network is there (also after deep sleep)
+    esp_timer_handle_t finger_timer_ = nullptr;
+    bool finger_pending_ = false;  // Main task
+    int finger_id_ = -1;
+    bool finger_ok_ = false;
+    int finger_tries_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -479,7 +510,7 @@ private:
         constexpr int64_t kStartSeconds = 45;  // Start, Wi-Fi and server answer
         constexpr int kMinBatteryPercent = 8;
         const int64_t seconds = BooAlarm::SecondsToNext();
-        if (seconds <= kStayAwakeSeconds) {
+        if (seconds <= kStayAwakeSeconds || BooFinger::Busy() || finger_pending_) {
             power_save_timer_->WakeUp();  // Rearms the request
             return;
         }
@@ -531,9 +562,27 @@ private:
         rtc_gpio_set_direction(kPowerButton, RTC_GPIO_MODE_INPUT_ONLY);
         rtc_gpio_pullup_dis(kPowerButton);
         rtc_gpio_pulldown_en(kPowerButton);
+        // The fingerprint sensor's WAKEUP reads high while a finger lies on it, so both share
+        // ext1 with ANY_HIGH. Only with a sensor that is asleep (otherwise the pin is not driven).
+        const uint64_t finger_mask = BooFinger::WakeMask();
+        if (finger_mask != 0) {
+            const gpio_num_t finger_pin = static_cast<gpio_num_t>(__builtin_ctzll(finger_mask));
+            rtc_gpio_init(finger_pin);
+            rtc_gpio_set_direction(finger_pin, RTC_GPIO_MODE_INPUT_ONLY);
+            rtc_gpio_pullup_dis(finger_pin);
+            rtc_gpio_pulldown_en(finger_pin);
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
+        uint64_t ext1_mask = 0;
         if (rtc_gpio_get_level(kPowerButton) == 0) {
-            esp_sleep_enable_ext1_wakeup(1ULL << kPowerButton, ESP_EXT1_WAKEUP_ANY_HIGH);
+            ext1_mask |= 1ULL << kPowerButton;
+        }
+        if (finger_mask != 0 &&
+            rtc_gpio_get_level(static_cast<gpio_num_t>(__builtin_ctzll(finger_mask))) == 0) {
+            ext1_mask |= finger_mask;
+        }
+        if (ext1_mask != 0) {
+            esp_sleep_enable_ext1_wakeup(ext1_mask, ESP_EXT1_WAKEUP_ANY_HIGH);
         }
 #endif
         BooAlarm::SaveSleepStage(4);
@@ -572,7 +621,7 @@ private:
         }
         const int64_t seconds = BooAlarm::SecondsToNext();
         if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
-            !pmic_->IsDischarging() || seconds <= 120) {
+            !pmic_->IsDischarging() || seconds <= 120 || BooFinger::Busy() || finger_pending_) {
             StartRestTimer();
             return;
         }
@@ -1074,6 +1123,87 @@ private:
         });
     }
 
+    // Main task: someone touched the fingerprint sensor
+    void OnFinger(int id, bool ok) {
+        SetScreen(true);
+        power_save_timer_->WakeUp();
+        if (ok) {
+            display_->ShowNotification("Hallo!", 2500);
+        } else {
+            display_->ShowRedNotification("Unbekannter Finger", 2500);
+        }
+        finger_id_ = id;
+        finger_ok_ = ok;
+        finger_tries_ = 0;
+        finger_pending_ = true;
+        ReportFinger();
+        if (finger_pending_) {
+            esp_timer_stop(finger_timer_);
+            esp_timer_start_periodic(finger_timer_, 1000000ULL);
+        }
+    }
+
+    // Main task. The server greets known fingers; a conversation goes on undisturbed.
+    void ReportFinger() {
+        if (!finger_pending_) {
+            esp_timer_stop(finger_timer_);
+            return;
+        }
+        const auto state = Application::GetInstance().GetDeviceState();
+        const bool ready = state == kDeviceStateIdle || state == kDeviceStateListening ||
+                           state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+        if (!ready && state != kDeviceStateUpgrading && ++finger_tries_ < 45) {
+            return;  // Still starting, the network comes later
+        }
+        finger_pending_ = false;
+        esp_timer_stop(finger_timer_);
+        if (ready) {
+            BooFinger::Report(BooAlarm::GetServerUrl("boo/finger?id=" + std::to_string(finger_id_) +
+                                                     "&ok=" + (finger_ok_ ? "1" : "0")),
+                              finger_ok_);
+        }
+    }
+
+    void InitializeFinger() {
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            Application::GetInstance().Schedule([arg]() {
+                static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->ReportFinger();
+            });
+        };
+        args.arg = this;
+        args.name = "finger_report";
+        args.skip_unhandled_events = true;
+        ESP_ERROR_CHECK(esp_timer_create(&args, &finger_timer_));
+        // Woken from deep sleep by a finger: identify at once, the finger may still lie there
+        const bool woke_by_finger =
+            esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+            (esp_sleep_get_wakeup_causes() & (1UL << ESP_SLEEP_WAKEUP_EXT1)) != 0 &&
+            (esp_sleep_get_ext1_wakeup_status() & (1ULL << BOO_FINGER_WAKE_GPIO)) != 0;
+        BooFinger::Callbacks callbacks;
+        callbacks.prompt = [this](const std::string& text, int duration_ms) {
+            Application::GetInstance().Schedule([this, text, duration_ms]() {
+                if (text.rfind("Fehler", 0) == 0) {
+                    display_->ShowRedNotification(text, duration_ms);
+                } else {
+                    display_->ShowNotification(text, duration_ms);
+                }
+            });
+        };
+        callbacks.wake_up = [this]() {
+            Application::GetInstance().Schedule([this]() {
+                SetScreen(true);
+                power_save_timer_->WakeUp();
+            });
+        };
+        callbacks.identified = [this](int id, bool ok, int) {
+            Application::GetInstance().Schedule([this, id, ok]() { OnFinger(id, ok); });
+        };
+        BooFinger::Start(std::move(callbacks), woke_by_finger);
+#endif
+    }
+
     // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
@@ -1098,6 +1228,7 @@ public:
         InitializeDisplay();
         InitializeTouch();
         InitializeBootMode();
+        InitializeFinger();
         InitializeButtons();
         InitializeTools();
         InitializeOfflineTimer();
@@ -1115,7 +1246,7 @@ public:
                          [this](int enabled, bool try_now) { ChangeShake(enabled, try_now); },
                          [this](int mode) { ChangeBootMode(mode); },
                          [this]() {
-                             return "\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                             return "\"finger\":" + BooFinger::GetStatusJson() + ",\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
                                     "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +

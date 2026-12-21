@@ -25,6 +25,12 @@
 #define EXAMPLE_PIN_NUM_LCD_RST GPIO_NUM_1
 #define PIN_NUM_TOUCH_RST GPIO_NUM_2
 #define PIN_NUM_TOUCH_INT GPIO_NUM_11
+// Fingerprint sensor HLK-ZW0922 (boo2_vertrag.md): sensor TX -> GPIO17, sensor RX <- GPIO39,
+// WAKEUP -> GPIO18 (high while a finger lies on it, RTC pin for deep sleep wakeup)
+#define BOO_FINGER_UART UART_NUM_1
+#define BOO_FINGER_RX_GPIO GPIO_NUM_17
+#define BOO_FINGER_TX_GPIO GPIO_NUM_39
+#define BOO_FINGER_WAKE_GPIO GPIO_NUM_18
 #endif
 
 #define AUDIO_CODEC_PA_PIN GPIO_NUM_46

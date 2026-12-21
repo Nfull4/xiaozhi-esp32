@@ -13,3 +13,10 @@ In the smaller form, the 1.75-inch capacitive HD AMOLED screen, highly integrate
 | <img style="width: 150px; height: auto; display: block; margin: 0 auto;" src= "https://www.waveshare.com/media/catalog/product/cache/1/image/560x560/9df78eab33525d08d6e5fb8d27136e95/e/s/esp32-s3-touch-amoled-1.75-b-3.jpg"> |
 | <img style="width: 150px; height: auto; display: block; margin: 0 auto;" src= "https://www.waveshare.com/media/catalog/product/cache/1/image/560x560/9df78eab33525d08d6e5fb8d27136e95/e/s/esp32-s3-touch-amoled-1.75-b-1.jpg"> |
 
+
+## Boo: fingerprint sensor (1.75C only)
+
+Optional Hi-Link HLK-ZW0922 on UART1, 57600 8N1: sensor TX -> GPIO17, sensor RX <- GPIO39,
+WAKEUP -> GPIO18 (high while touched, also wakes from deep sleep), SENSOR_3.3V and MCU_3.3V to 3.3 V.
+Without a sensor Boo behaves as before. Driver: `boo_finger.cc`, protocol: `boo_finger_core.h`,
+host test: `g++ -std=c++17 -I. tests/boo_finger_test.cc -o /tmp/t && /tmp/t`.
