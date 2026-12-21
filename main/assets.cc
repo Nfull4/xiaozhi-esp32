@@ -4,6 +4,7 @@
 #include "cjson_utils.h"
 #include "display.h"
 #include "lvgl_theme.h"
+#include "settings.h"
 #if HAVE_LVGL
 #include <spi_flash_mmap.h>
 #endif
@@ -153,12 +154,26 @@ bool Assets::LvglStrategy::InitializePartition(Assets* assets) {
     if (!Assets::FindPartition(assets)) {
         return false;
     }
+    if (!assets->HasTwoSlots()) {
+        assets->slot_ = 0;
+        return MapSlot(assets, 0);
+    }
+    assets->slot_ = Settings("assets", false).GetInt("slot", 0) == 1 ? 1 : 0;
+    if (MapSlot(assets, assets->slot_)) {
+        return true;
+    }
+    ESP_LOGW(TAG, "Package %d is damaged, trying the other one", assets->slot_);
+    assets->slot_ = 1 - assets->slot_;
+    return MapSlot(assets, assets->slot_);
+}
 
+bool Assets::LvglStrategy::MapSlot(Assets* assets, int slot) {
+    const size_t base = slot * kSlotSize;
     // Read the header first so we only mmap the payload in use. On ESP32-C3 the
     // free MMU data pages can be smaller than a full 1MB assets partition even
     // when the packed assets.bin itself fits.
     uint8_t header[12] = {};
-    esp_err_t err = esp_partition_read(assets->partition_, 0, header, sizeof(header));
+    esp_err_t err = esp_partition_read(assets->partition_, base, header, sizeof(header));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read assets header: %s", esp_err_to_name(err));
         return false;
@@ -168,17 +183,17 @@ bool Assets::LvglStrategy::InitializePartition(Assets* assets) {
     uint32_t stored_chksum = *(uint32_t*)(header + 4);
     uint32_t stored_len = *(uint32_t*)(header + 8);
 
-    if (stored_len == 0 || stored_len > assets->partition_->size - 12) {
+    if (stored_len == 0 || stored_len > assets->SlotSize() - 12) {
         ESP_LOGD(TAG, "The stored_len (0x%lx) is greater than the partition size (0x%lx) - 12",
-                 stored_len, assets->partition_->size);
+                 stored_len, static_cast<uint32_t>(assets->SlotSize()));
         return false;
     }
 
     constexpr uint32_t kMmuPageSize = 64 * 1024;
     uint32_t map_size = 12 + stored_len;
     map_size = (map_size + kMmuPageSize - 1) & ~(kMmuPageSize - 1);
-    if (map_size > assets->partition_->size) {
-        map_size = assets->partition_->size;
+    if (map_size > assets->SlotSize()) {
+        map_size = assets->SlotSize();
     }
 
     int free_pages = spi_flash_mmap_get_free_pages(SPI_FLASH_MMAP_DATA);
@@ -192,7 +207,7 @@ bool Assets::LvglStrategy::InitializePartition(Assets* assets) {
         return false;
     }
 
-    err = esp_partition_mmap(assets->partition_, 0, map_size, ESP_PARTITION_MMAP_DATA,
+    err = esp_partition_mmap(assets->partition_, base, map_size, ESP_PARTITION_MMAP_DATA,
                              (const void**)&mmap_root_, &mmap_handle_);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to mmap assets partition: %s", esp_err_to_name(err));
@@ -521,9 +536,9 @@ bool Assets::Download(std::string url,
         return false;
     }
 
-    if (content_length > partition_->size) {
-        ESP_LOGE(TAG, "Assets file size (%u) is larger than partition size (%lu)", content_length,
-                 partition_->size);
+    if (content_length > SlotSize()) {
+        ESP_LOGE(TAG, "Assets file size (%u) is larger than the space for it (%u)", content_length,
+                 SlotSize());
         return false;
     }
 
@@ -546,8 +561,11 @@ bool Assets::Download(std::string url,
         return false;
     }
 
-    // Unapply the partition
-    UnApplyPartition();
+    const int target = HasTwoSlots() && partition_valid_ ? 1 - slot_ : slot_;
+    const size_t base = target * kSlotSize;
+    if (!HasTwoSlots()) {
+        UnApplyPartition();
+    }
 
     size_t sectors_to_erase = (content_length + SECTOR_SIZE - 1) / SECTOR_SIZE;
     size_t total_erase_size = sectors_to_erase * SECTOR_SIZE;
@@ -600,15 +618,15 @@ bool Assets::Download(std::string url,
             while (current_sector < needed_sectors) {
                 size_t sector_start = current_sector * SECTOR_SIZE;
                 size_t sector_end = sector_start + SECTOR_SIZE;
-                if (sector_end > partition_->size) {
+                if (sector_end > SlotSize()) {
                     ESP_LOGE(TAG, "Sector end (%u) exceeds partition size (%lu)", sector_end,
-                             partition_->size);
+                             static_cast<unsigned long>(SlotSize()));
                     erase_failed = true;
                     break;
                 }
                 ESP_LOGD(TAG, "Erasing sector %u (offset: %u, size: %u)", current_sector,
                          sector_start, SECTOR_SIZE);
-                esp_err_t err = esp_partition_erase_range(partition_, sector_start, SECTOR_SIZE);
+                esp_err_t err = esp_partition_erase_range(partition_, base + sector_start, SECTOR_SIZE);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to erase sector %u at offset %u: %s", current_sector,
                              sector_start, esp_err_to_name(err));
@@ -622,7 +640,7 @@ bool Assets::Download(std::string url,
                 break;
             }
 
-            esp_err_t err = esp_partition_write(partition_, HEADER_SIZE + total_written,
+            esp_err_t err = esp_partition_write(partition_, base + HEADER_SIZE + total_written,
                                                 buffer.get() + buf_pos, write_len);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write to assets partition at offset %u: %s",
@@ -660,7 +678,7 @@ bool Assets::Download(std::string url,
 
     // Write header
     if (success) {
-        esp_err_t err = esp_partition_write(partition_, 0, header_buf, HEADER_SIZE);
+        esp_err_t err = esp_partition_write(partition_, base, header_buf, HEADER_SIZE);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to write assets header to partition: %s", esp_err_to_name(err));
             success = false;
@@ -677,11 +695,19 @@ bool Assets::Download(std::string url,
              "erased: %u",
              (unsigned int)(header_collected + total_written), (unsigned int)current_sector);
 
-    // Re-initialize the assets partition
-    if (!InitializePartition()) {
-        ESP_LOGE(TAG, "Failed to re-initialize assets partition");
+    // Switch to the new package. If it is damaged, the old one is used again.
+    UnApplyPartition();
+    const int previous = slot_;
+    if (HasTwoSlots()) {
+        Settings("assets", true).SetInt("slot", target);
+    }
+    const bool valid = InitializePartition();
+    if (!valid || slot_ != target) {
+        ESP_LOGE(TAG, "The new assets are damaged");
+        if (HasTwoSlots()) {
+            Settings("assets", true).SetInt("slot", valid ? slot_ : previous);
+        }
         return false;
     }
-
     return true;
 }

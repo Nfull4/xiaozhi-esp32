@@ -423,7 +423,8 @@ void Application::CheckAssetsVersion() {
     auto display = board.GetDisplay();
     auto& assets = Assets::GetInstance();
 
-    if (!assets.partition_valid()) {
+    // A damaged package must not keep a new one from being loaded
+    if (!assets.has_partition()) {
         ESP_LOGW(TAG, "Assets partition is disabled for board %s", BOARD_NAME);
         return;
     }
@@ -445,7 +446,7 @@ void Application::CheckAssetsVersion() {
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
 
-        // A broken download leaves the device without a picture and wake word, so try again
+        // Mobile connections break now and then. The old package stays until a new one is complete.
         bool success = false;
         for (int attempt = 0; attempt < 4 && !success; attempt++) {
             if (attempt > 0) {
@@ -468,10 +469,12 @@ void Application::CheckAssetsVersion() {
                   Lang::Sounds::OGG_EXCLAMATION);
             vTaskDelay(pdMS_TO_TICKS(2000));
             SetDeviceState(kDeviceStateActivating);
-            return;
         }
     }
 
+    if (!assets.partition_valid()) {
+        return;
+    }
     // Apply assets
     assets.Apply();
     display->SetChatMessage("system", "");

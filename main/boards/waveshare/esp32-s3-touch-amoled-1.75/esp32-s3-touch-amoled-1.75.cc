@@ -25,6 +25,7 @@
 #include <driver/i2c_master.h>
 #include <driver/rtc_io.h>
 #include "boo_alarm.h"
+#include "boo_battery.h"
 #include "boo_gesture.h"
 #include "boo_orientation.h"
 #include "boo_remarks.h"
@@ -154,6 +155,19 @@ class CustomLcdDisplay : public SpiLcdDisplay {
 private:
     const LvglImage* shown_emotion_ = nullptr;
     BooGesture gesture_;
+    BooBattery battery_;
+    std::atomic<int> shown_battery_ = -1;  // level, plus 1000 while charging
+
+    // Pictures come in different sizes. Fill the space below the status line, never enlarge.
+    void FitRobot() {
+        constexpr int kSpace = 336;
+        if (emoji_image_ == nullptr) {
+            return;
+        }
+        const int size = std::max(lv_image_get_src_width(emoji_image_),
+                                  lv_image_get_src_height(emoji_image_));
+        lv_image_set_scale(emoji_image_, size > kSpace ? 256 * kSpace / size : 256);
+    }
 
 public:
     static void rounder_event_cb(lv_event_t* e) {
@@ -243,19 +257,22 @@ public:
     void ApplyRoundLayout() {
         // Obere Leiste: nur WLAN- und Stumm-Symbol, schmal und mittig (Ecken sind abgeschnitten)
         if (top_bar_ != nullptr) {
-            lv_obj_set_width(top_bar_, 170);
+            lv_obj_set_width(top_bar_, 180);
+            lv_obj_set_flex_align(top_bar_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                                  LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(top_bar_, 10, 0);
             lv_obj_set_style_bg_opa(top_bar_, LV_OPA_TRANSP, 0);
             lv_obj_set_style_pad_left(top_bar_, 8, 0);
             lv_obj_set_style_pad_right(top_bar_, 8, 0);
-            lv_obj_set_style_pad_top(top_bar_, 22, 0);
-            lv_obj_set_style_pad_bottom(top_bar_, 4, 0);
+            lv_obj_set_style_pad_top(top_bar_, 16, 0);
+            lv_obj_set_style_pad_bottom(top_bar_, 2, 0);
             lv_obj_align(top_bar_, LV_ALIGN_TOP_MID, 0, 0);
         }
         // Status-Text darunter, innerhalb der Kreisbreite
         if (status_bar_ != nullptr) {
-            lv_obj_set_size(status_bar_, 300, 40);
+            lv_obj_set_size(status_bar_, 300, 32);
             lv_obj_set_style_pad_all(status_bar_, 0, 0);
-            lv_obj_align(status_bar_, LV_ALIGN_TOP_MID, 0, 58);
+            lv_obj_align(status_bar_, LV_ALIGN_TOP_MID, 0, 52);
             if (status_label_ != nullptr) {
                 lv_obj_set_width(status_label_, 270);
                 lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 0);
@@ -301,7 +318,17 @@ public:
         }
         const bool shown = SpiLcdDisplay::SetEmotion(emotion);
         shown_emotion_ = (shown && emotion_uses_image_) ? image : nullptr;
+        FitRobot();
         return shown;
+    }
+
+    void SetBattery(int level, bool charging) {
+        const int value = level + (charging ? 1000 : 0);
+        if (shown_battery_.exchange(value) == value) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        battery_.Set(level, charging);
     }
 
     // display_ccw: whole picture in quarter steps; extra_ccw: robot only, -45, 0 or 45 degrees
@@ -343,23 +370,16 @@ public:
         DisplayLockGuard lock(this);
         ApplyBubbleStyle();
         ApplyRoundLayout();
-        // Roboter kleiner und etwas nach oben, damit Status oben und Sprechblase unten frei bleiben
-        if (emoji_image_ != nullptr) {
-            lv_image_set_scale(emoji_image_, 170);
-        }
+        // Der Roboter steht unter der Statuszeile, die Sprechblase darf seine Beine verdecken
         if (emoji_box_ != nullptr) {
             lv_obj_set_style_translate_y(emoji_box_, BooGesture::kBoxY, 0);
             // A turned robot is wider than its box
             lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
         }
-        // Akku-Anzeige rechts neben dem Roboter, gross und im sichtbaren Bereich
-        if (battery_label_ != nullptr) {
-            lv_obj_set_parent(battery_label_, lv_screen_active());
-            lv_obj_set_style_margin_left(battery_label_, 0, 0);
-            lv_obj_set_style_transform_pivot_x(battery_label_, LV_PCT(50), 0);
-            lv_obj_set_style_transform_pivot_y(battery_label_, LV_PCT(50), 0);
-            lv_obj_set_style_transform_scale(battery_label_, 384, 0);
-            lv_obj_align(battery_label_, LV_ALIGN_RIGHT_MID, -42, 0);
+        // Akku mit Prozentzahl direkt neben dem WLAN-Symbol, statt des einfachen Symbols
+        if (battery_label_ != nullptr && top_bar_ != nullptr) {
+            lv_obj_add_flag(battery_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(battery_.Create(top_bar_), 1);
         }
         if (emoji_box_ != nullptr && emoji_image_ != nullptr) {
             gesture_.Create(lv_screen_active(), emoji_box_, emoji_image_);
@@ -392,7 +412,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
     Button boot_button_;
-    CustomLcdDisplay* display_;
+    CustomLcdDisplay* display_ = nullptr;
     CustomBacklight* backlight_;
     esp_lcd_panel_handle_t panel_ = nullptr;
     esp_io_expander_handle_t io_expander = NULL;
@@ -1032,7 +1052,11 @@ public:
         }
 
         level = pmic_->GetLevel();
-        return pmic_->HasBattery();
+        const bool present = pmic_->HasBattery();
+        if (present && display_ != nullptr) {
+            display_->SetBattery(level, charging);
+        }
+        return present;
     }
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {

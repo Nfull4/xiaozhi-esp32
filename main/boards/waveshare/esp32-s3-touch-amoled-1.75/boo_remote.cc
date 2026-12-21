@@ -4,7 +4,9 @@
 #include "audio_codec.h"
 #include "boo_alarm.h"
 #include "backlight.h"
+#include "assets.h"
 #include "board.h"
+#include "display/lvgl_display/lvgl_display.h"
 #include "mcp_server.h"
 #include "settings.h"
 
@@ -18,6 +20,9 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <memory>
+
+#include <freertos/semphr.h>
 
 #define TAG "BooRemote"
 
@@ -65,6 +70,7 @@ std::string GetStatus() {
                 (extra_status_ ? "," + extra_status_() : std::string());
         json += ",\"dim_min\":" + std::to_string(settings.GetInt("sleep_dim_min", -1)) +
                 ",\"off_min\":" + std::to_string(settings.GetInt("sleep_off_min", -1)) +
+                ",\"picture_ok\":" + (Assets::GetInstance().partition_valid() ? "true" : "false") +
                 ",\"version\":\"" + version + "\"}";
     }
     return json;
@@ -77,6 +83,30 @@ esp_err_t HandleStatus(httpd_req_t* req) {
     const std::string json = GetStatus();
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json.data(), json.size());
+}
+
+// What the screen shows right now, as JPEG. Drawn on the main task, which has the stack for it.
+esp_err_t HandlePicture(httpd_req_t* req) {
+    if (!IsAuthorized(req)) {
+        return Reject(req, "403 Forbidden");
+    }
+    struct Job {
+        std::string jpeg;
+        bool ok = false;
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        ~Job() { vSemaphoreDelete(done); }
+    };
+    auto job = std::make_shared<Job>();
+    Application::GetInstance().Schedule([job]() {
+        auto display = dynamic_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
+        job->ok = display != nullptr && display->SnapshotToJpeg(job->jpeg, 85);
+        xSemaphoreGive(job->done);
+    });
+    if (xSemaphoreTake(job->done, pdMS_TO_TICKS(3000)) != pdTRUE || !job->ok) {
+        return Reject(req, "503 Service Unavailable");
+    }
+    httpd_resp_set_type(req, "image/jpeg");
+    return httpd_resp_send(req, job->jpeg.data(), job->jpeg.size());
 }
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
@@ -206,11 +236,18 @@ void AddTools() {
                         [](const PropertyList& properties) -> ReturnValue {
                             const Applied applied = Apply(properties["json"].value<std::string>());
                             if (applied == Applied::kOkReboot) {
-                                auto& app = Application::GetInstance();
-                                app.Schedule([&app]() {
-                                    vTaskDelay(pdMS_TO_TICKS(800));  // Let the answer out
-                                    app.Reboot();
-                                });
+                                // The answer is sent by the main task, so do not block it
+                                static esp_timer_handle_t timer = nullptr;
+                                if (timer == nullptr) {
+                                    esp_timer_create_args_t args = {};
+                                    args.callback = [](void*) {
+                                        Application::GetInstance().Schedule(
+                                            []() { Application::GetInstance().Reboot(); });
+                                    };
+                                    args.name = "boo_reboot";
+                                    esp_timer_create(&args, &timer);
+                                }
+                                esp_timer_start_once(timer, 1500000);
                             }
                             return applied == Applied::kOk || applied == Applied::kOkReboot;
                         });
@@ -283,6 +320,11 @@ void BooRemote::Start(std::function<void()> wake_up,
     status.method = HTTP_GET;
     status.handler = HandleStatus;
     httpd_register_uri_handler(server, &status);
+    httpd_uri_t picture = {};
+    picture.uri = "/boo/bild";
+    picture.method = HTTP_GET;
+    picture.handler = HandlePicture;
+    httpd_register_uri_handler(server, &picture);
     httpd_uri_t set = {};
     set.uri = "/boo/set";
     set.method = HTTP_POST;

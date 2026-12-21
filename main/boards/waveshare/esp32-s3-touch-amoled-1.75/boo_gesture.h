@@ -99,8 +99,8 @@ private:
             const double angle = 2 * M_PI * (t * 0.7 + static_cast<double>(i) / kStars);
             const double depth = std::sin(angle);  // 1 in front of the head, -1 behind it
             lv_obj_align(stars_[i], LV_ALIGN_CENTER,
-                         static_cast<int>(std::lround(x + 104 * std::cos(angle))),
-                         static_cast<int>(std::lround(y - 128 + 16 * depth)));
+                         static_cast<int>(std::lround(x + 112 * std::cos(angle))),
+                         static_cast<int>(std::lround(y - 120 + 16 * depth)));
             const int opa = static_cast<int>(170 + 85 * depth);
             lv_obj_set_style_line_opa(
                 stars_[i], ms > kDurationMs - 500 ? opa * (kDurationMs - ms) / 500 : opa, 0);
@@ -108,7 +108,7 @@ private:
     }
 
 public:
-    static constexpr int kBoxY = -22;  // The robot sits a little above the middle
+    static constexpr int kBoxY = 24;  // The robot stands below the status line
 
 private:
     static constexpr int kStars = 5;
