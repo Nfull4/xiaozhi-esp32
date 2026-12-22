@@ -15,6 +15,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_event.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_sleep.h>
@@ -436,9 +437,6 @@ public:
             return;
         }
         if (on ? use_mode_ == BooRemote::kAssistantOnly : use_mode_ == BooRemote::kPetOnly) {
-            if (!on) {
-                pet_view_->Say("Im Moment spiele ich nur. Ändern kannst du das in der App.", 3200);
-            }
             return;
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
@@ -955,6 +953,8 @@ private:
     bool offline_test_ = false;
     bool searching_ = false;
     bool pet_opened_ = false;           // By the device, not by hand
+    bool network_rests_ = false;        // Pet only: switched off to save power
+    int64_t network_until_us_ = 300 * 1000000LL;
     int search_ticks_ = 0;
     int search_change_ = 0;
     int64_t setup_offer_until_us_ = 0;  // Another tap enters the Wi-Fi setup
@@ -970,6 +970,8 @@ private:
     int finger_id_ = -1;
     bool finger_ok_ = false;
     int finger_tries_ = 0;
+    int finger_taps_ = 0;
+    int64_t finger_tap_us_ = 0;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -1259,7 +1261,7 @@ private:
 
     // Stopping waits for running event handlers, and these wait for the manager that is being
     // stopped. So it happens inside the event loop, where the two can never meet.
-    enum StationAction : int32_t { kStationStop, kStationRestart, kStationSetup };
+    enum StationAction : int32_t { kStationStop, kStationRestart, kStationSetup, kStationOff };
     static constexpr const char* kStationEvent = "BOO_STATION";
 
     void PostStation(StationAction action) {
@@ -1269,7 +1271,7 @@ private:
     static void OnStationEvent(void* arg, esp_event_base_t, int32_t action, void*) {
         auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg);
         auto& wifi = WifiManager::GetInstance();
-        if (wifi.IsConnected() || wifi.IsConfigMode()) {
+        if (wifi.IsConfigMode() || (wifi.IsConnected() && action != kStationOff)) {
             return;  // Found one in the meantime
         }
         wifi.StopStation();
@@ -1293,7 +1295,7 @@ private:
         if (!Application::GetInstance().IsOffline() || WifiManager::GetInstance().IsConnected()) {
             return;
         }
-        if (++search_ticks_ < search_change_) {
+        if (++search_ticks_ < search_change_ || network_rests_) {
             return;
         }
         if (searching_) {
@@ -1303,6 +1305,57 @@ private:
         } else {
             StartSearch();
         }
+    }
+
+    // Pet only: everything runs on the device, the network is for the app alone. It rests
+    // unless the device is charging or somebody uses the app. Main task, every 30 s.
+    void RestNetwork() {
+        if (use_mode_ != BooRemote::kPetOnly ||
+            Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return;
+        }
+        if (OnUsbPower()) {
+            WakeNetwork();
+            return;
+        }
+        const int64_t now = esp_timer_get_time();
+        if (!network_rests_ && now > network_until_us_ && now - BooRemote::LastRequestUs() > 180 * 1000000LL) {
+            ESP_LOGI(TAG, "The network rests");
+            network_rests_ = true;
+            searching_ = false;
+            PostStation(kStationOff);
+        }
+    }
+
+    void WakeNetwork() {
+        if (network_rests_) {
+            network_rests_ = false;
+            StartSearch();
+        }
+    }
+
+    // Main task, a swipe in the pet only mode or three taps on the fingerprint sensor
+    void NetworkForApp(bool may_set_up) {
+        const int64_t now = esp_timer_get_time();
+        if (may_set_up && now < setup_offer_until_us_) {
+            setup_offer_until_us_ = 0;
+            esp_timer_stop(network_timer_);
+            Application::GetInstance().LeaveOffline();
+            EnterWifiConfigMode();
+            return;
+        }
+        setup_offer_until_us_ = 0;
+        network_until_us_ = now + 300 * 1000000LL;
+        if (WifiManager::GetInstance().IsConnected()) {
+            display_->PetSay("WLAN ist an. Einstellungen gehen jetzt in der App.", 3500);
+            display_->ShowNotification("WLAN ist an", 2500);
+            return;
+        }
+        display_->PetSay("Ich schalte kurz das WLAN ein …", 3500);
+        network_rests_ = false;
+        StartSearch();
+        esp_timer_stop(network_timer_);
+        esp_timer_start_once(network_timer_, 20 * 1000000ULL);
     }
 
     // Main task: the user wants to talk, but there is no network
@@ -1332,6 +1385,18 @@ private:
     // Main task, 20 s after the question and again a minute later
     void NetworkAnswer() {
         const bool offline = Application::GetInstance().IsOffline();
+        if (use_mode_ == BooRemote::kPetOnly) {
+            if (setup_offer_until_us_ != 0) {
+                setup_offer_until_us_ = 0;
+            } else if (WifiManager::GetInstance().IsConnected()) {
+                display_->PetSay("Verbunden. Die App geht jetzt.", 3500);
+            } else {
+                display_->PetSay("Kein Netz gefunden. Noch einmal wischen: WLAN einrichten", 6000);
+                setup_offer_until_us_ = esp_timer_get_time() + 40 * 1000000LL;
+                esp_timer_start_once(network_timer_, 40 * 1000000ULL);
+            }
+            return;
+        }
         if (offline && setup_offer_until_us_ == 0) {
             if (display_->PetVisible()) {
                 return;  // Went back to playing
@@ -1381,6 +1446,7 @@ private:
     // Laeuft alle 30 s. Ohne Netz: alle 2 Minuten neu verbinden (nach 10 Minuten seltener),
     // im Akkubetrieb nach 10 Minuten ausschalten.
     void CheckOffline() {
+        Application::GetInstance().Schedule([this]() { RestNetwork(); });
         if (Application::GetInstance().IsOffline()) {
             offline_checks_ = 0;
             Application::GetInstance().Schedule([this]() { SearchTick(); });
@@ -1848,6 +1914,10 @@ private:
             app.Schedule([this, swipe, start_x, start_y]() {
                 pet_opened_ = false;
                 power_save_timer_->WakeUp();
+                if (swipe && use_mode_ == BooRemote::kPetOnly) {
+                    NetworkForApp(true);
+                    return;
+                }
                 swipe ? display_->ShowPet(false) : display_->PetTap(start_x, start_y);
             });
             return;
@@ -1903,6 +1973,15 @@ private:
         power_save_timer_->WakeUp();
         if (ok) {
             display_->ShowNotification("Hallo!", 2500);
+            display_->PetSay("Hallo!", 1500);
+            // Three times in a row: the greeting stays, and the network comes on as well
+            const int64_t now = esp_timer_get_time();
+            finger_taps_ = now - finger_tap_us_ < 4 * 1000000LL ? finger_taps_ + 1 : 1;
+            finger_tap_us_ = now;
+            if (finger_taps_ >= 3) {
+                finger_taps_ = 0;
+                NetworkForApp(false);
+            }
         } else {
             display_->ShowRedNotification("Unbekannter Finger", 2500);
         }
@@ -1931,7 +2010,7 @@ private:
         }
         finger_pending_ = false;
         esp_timer_stop(finger_timer_);
-        if (ready) {
+        if (ready && WifiManager::GetInstance().IsConnected()) {
             BooFinger::Report(BooAlarm::GetServerUrl("boo/finger?id=" + std::to_string(finger_id_) +
                                                      "&ok=" + (finger_ok_ ? "1" : "0")),
                               finger_ok_);
@@ -1987,7 +2066,7 @@ private:
 
     void InitializeWakeMode() {
         wake_mode_ = BooWakeMode::Clamp(Settings("wake", false).GetInt("mode", BooWakeMode::kAlways));
-        wake_allowed_ = BooWakeMode::Allowed(wake_mode_, OnUsbPower());
+        wake_allowed_ = BooWakeMode::Allowed(wake_mode_, OnUsbPower()) && use_mode_ != BooRemote::kPetOnly;
         // Before the audio service starts, so that it never listens when it should not
         Application::GetInstance().GetAudioService().SetWakeWordAllowed(wake_allowed_);
         ESP_LOGI(TAG, "Wake word mode %d, %s", wake_mode_.load(), wake_allowed_ ? "on" : "off");
@@ -2038,6 +2117,10 @@ private:
         pet_opened_ = false;
         display_->SetUseMode(mode);
         UpdateWakeWord();
+        network_until_us_ = esp_timer_get_time() + 300 * 1000000LL;
+        if (mode != BooRemote::kPetOnly) {
+            WakeNetwork();
+        }
     }
 
     // Main task, from the phone app
@@ -2083,6 +2166,7 @@ private:
 
 public:
     WaveshareEsp32s3TouchAMOLED1inch75() : boot_button_(BOOT_BUTTON_GPIO) {
+        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
         InitializePowerSaveTimer();
         InitializeCodecI2c();
 #if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75
@@ -2098,7 +2182,6 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeOfflineTimer();
-        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
     }
 
     // In small steps: one long expression would need more stack than the web server has to spare
@@ -2122,6 +2205,8 @@ public:
         };
         number(",\"boot_mode\":", boot_mode_);
         number(",\"use_mode\":", use_mode_);
+        number(",\"heap_free\":", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        number(",\"psram_free\":", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         flag(",\"screen_off\":", screen_off_);
         flag(",\"shake\":{\"on\":", shake_enabled_);
         number(",\"count\":", shake_count_);

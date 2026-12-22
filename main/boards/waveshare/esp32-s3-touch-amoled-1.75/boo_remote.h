@@ -1,6 +1,7 @@
 #ifndef BOO_REMOTE_H
 #define BOO_REMOTE_H
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -35,6 +36,8 @@ void Start(std::function<void()> wake_up,
            std::function<void(int)> wake_mode, std::function<void(const PetCommand&)> pet,
            std::function<void(int)> use_mode,
            std::function<std::string()> extra_status);
+// When the app last asked something, in microseconds since the start
+int64_t LastRequestUs();
 }  // namespace BooRemote
 
 #endif  // BOO_REMOTE_H

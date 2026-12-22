@@ -6,6 +6,7 @@
 #include "local_server.h"
 #include "settings.h"
 
+#include <wifi_manager.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -165,7 +166,8 @@ namespace {
 void Check() {
     auto& app = Application::GetInstance();
     const auto state = app.GetDeviceState();
-    const bool offline = state == kDeviceStateWifiConfiguring || app.IsOffline();
+    const bool offline = state == kDeviceStateWifiConfiguring || app.IsOffline() ||
+                         !WifiManager::GetInstance().IsConnected();
     if (state != kDeviceStateIdle && !offline) {
         return;  // Busy, for example in a conversation: ring afterwards
     }

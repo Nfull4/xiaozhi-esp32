@@ -21,6 +21,7 @@
 #include <esp_timer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -45,6 +46,8 @@ std::function<void(int)> use_mode_;
 std::function<void(const BooRemote::PetCommand&)> pet_;
 std::function<void(int)> wake_mode_;
 
+std::atomic<int64_t> last_request_us_{0};
+
 bool IsAuthorized(httpd_req_t* req) {
     char sent[80] = {};
     if (httpd_req_get_hdr_value_str(req, "X-Boo-Key", sent, sizeof(sent)) != ESP_OK) {
@@ -59,7 +62,11 @@ bool IsAuthorized(httpd_req_t* req) {
     for (size_t i = 0; i < key.size(); i++) {
         diff |= key[i] ^ sent[i];
     }
-    return diff == 0;
+    const bool ok = diff == 0;
+    if (ok) {
+        last_request_us_ = esp_timer_get_time();
+    }
+    return ok;
 }
 
 esp_err_t Reject(httpd_req_t* req, const char* status) {
@@ -328,7 +335,7 @@ Applied Apply(const std::string& body) {
         pet.restart = cJSON_IsTrue(cJSON_GetObjectItem(item, "neu"));
     }
     item = cJSON_GetObjectItem(root, "use_mode");
-    const int use_mode = cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= kPetOnly ? item->valueint : -1;
+    const int use_mode = cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= BooRemote::kPetOnly ? item->valueint : -1;
     item = cJSON_GetObjectItem(root, "say");
     const std::string say = cJSON_IsString(item) && strlen(item->valuestring) <= 200 ? item->valuestring : "";
     std::string wake;
@@ -494,11 +501,14 @@ void TakeFromStartRequest() {
 }
 }  // namespace
 
+int64_t BooRemote::LastRequestUs() { return last_request_us_; }
+
 void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, int, bool)> orientation,
                       std::function<void(int, bool)> shake, std::function<void(int)> boot_mode,
                       std::function<void(int)> wake_mode,
                       std::function<void(const PetCommand&)> pet,
+                      std::function<void(int)> use_mode,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     static bool started = false;
