@@ -15,6 +15,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_event.h>
+#include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
@@ -2231,6 +2232,9 @@ public:
         };
         number(",\"boot_mode\":", boot_mode_);
         number(",\"use_mode\":", use_mode_);
+        uint32_t flash = 0;  // Of the chip itself, whatever the partition table uses
+        esp_flash_get_physical_size(nullptr, &flash);
+        number(",\"flash_mb\":", flash / (1024 * 1024));
         number(",\"heap_free\":", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         number(",\"psram_free\":", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         flag(",\"screen_off\":", screen_off_);
