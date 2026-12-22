@@ -20,3 +20,13 @@ Optional Hi-Link HLK-ZW0922 on UART1, 57600 8N1: sensor TX -> GPIO17, sensor RX 
 WAKEUP -> GPIO18 (high while touched, also wakes from deep sleep), SENSOR_3.3V and MCU_3.3V to 3.3 V.
 Without a sensor Boo behaves as before. Driver: `boo_finger.cc`, protocol: `boo_finger_core.h`,
 host test: `g++ -std=c++17 -I. tests/boo_finger_test.cc -o /tmp/t && /tmp/t`.
+
+## Boo: wake word mode and power saving (2.16)
+
+`/boo/set` and `self.boo.set` accept `{"wake_mode":0|1|2}`: 0 off, 1 always (default), 2 only while
+USB power is present. Stored in NVS namespace `wake`, key `mode`. Without the wake word the audio
+engine stops listening and the microphones, the I2S input and the codec close after 15 s; tapping
+the screen and the BOOT button still start a conversation. Status: `"wake":{"text":...,"on":bool,"mode":n}`,
+`"power":{...,"amp":bool}` shows whether the speaker amplifier is on (it is switched off after 10 s
+without sound). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
+switches the motion sensor off. Host test: `g++ -std=c++17 -I. tests/boo_wake_mode_test.cc -o /tmp/w && /tmp/w`.

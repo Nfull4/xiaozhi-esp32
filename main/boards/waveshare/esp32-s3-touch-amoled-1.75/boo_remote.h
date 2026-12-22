@@ -14,10 +14,11 @@ namespace BooRemote {
 // shake(1 or 0 to switch it, -1 to keep it, try it now) runs on the main task as well
 // boot_mode(0 talk, 1 screen off and sleep, 2 screen off) as well
 // orientation(mode or -1, direction or 0, calibrate) runs on the main task as well
+// wake_mode(0 off, 1 always, 2 only on USB power) as well
 void Start(std::function<void()> wake_up,
            std::function<void(int, int, bool)> orientation,
            std::function<void(int, bool)> shake, std::function<void(int)> boot_mode,
-           std::function<std::string()> extra_status);
+           std::function<void(int)> wake_mode, std::function<std::string()> extra_status);
 }  // namespace BooRemote
 
 #endif  // BOO_REMOTE_H

@@ -138,6 +138,10 @@ public:
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
+    // false keeps wake word detection off: EnableWakeWordDetection(true) then only prepares the
+    // audio engine. Conversations, voice processing and audio testing are not affected.
+    void SetWakeWordAllowed(bool allowed) { wake_word_allowed_.store(allowed); }
+    bool IsWakeWordAllowed() const { return wake_word_allowed_.load(); }
     void ReleaseWakeWordResources();
     void EnableVoiceProcessing(bool enable);
     void EnableAudioTesting(bool enable);
@@ -209,6 +213,7 @@ private:
     bool device_aec_enabled_ = false;
 #endif
     std::atomic<bool> service_stopped_{true};
+    std::atomic<bool> wake_word_allowed_{true};
     std::atomic<bool> audio_input_need_warmup_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;

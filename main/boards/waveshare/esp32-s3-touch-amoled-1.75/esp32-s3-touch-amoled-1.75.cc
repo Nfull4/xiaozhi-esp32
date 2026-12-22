@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <atomic>
 #include <iterator>
+#include <mutex>
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <driver/rtc_io.h>
 #include "boo_alarm.h"
@@ -33,6 +35,7 @@
 #include "boo_remarks.h"
 #include "boo_remote.h"
 #include "boo_shake.h"
+#include "boo_wake_mode.h"
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
@@ -448,6 +451,63 @@ protected:
     }
 };
 
+// The codec shares one I2S port for speaker and microphones. While the microphones run (wake
+// word), AudioService keeps the speaker side open, because the I2S clocks must keep running.
+// The amplifier does not have to: it is switched off after a pause and on again with the next
+// sound. The DAC and the clocks stay as they are.
+class BooAudioCodec : public BoxAudioCodec {
+public:
+    using BoxAudioCodec::BoxAudioCodec;
+
+    void StartAmplifierTimer() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) { static_cast<BooAudioCodec*>(arg)->CheckAmplifier(); };
+        args.arg = this;
+        args.name = "boo_pa";
+        args.skip_unhandled_events = true;
+        if (esp_timer_create(&args, &timer_) == ESP_OK) {
+            esp_timer_start_periodic(timer_, 1000000);
+        }
+    }
+
+    virtual void EnableOutput(bool enable) override {
+        std::lock_guard<std::mutex> lock(pa_mutex_);
+        BoxAudioCodec::EnableOutput(enable);  // Opening switches the amplifier on, closing off
+        pa_off_ = false;
+        last_output_us_ = esp_timer_get_time();
+    }
+
+    virtual void OutputData(std::vector<int16_t>& data) override {
+        {
+            std::lock_guard<std::mutex> lock(pa_mutex_);
+            last_output_us_ = esp_timer_get_time();
+            if (pa_off_ && output_enabled_) {
+                gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
+                pa_off_ = false;
+                vTaskDelay(pdMS_TO_TICKS(5));  // Let the amplifier start
+            }
+        }
+        BoxAudioCodec::OutputData(data);
+    }
+
+    bool amplifier_on() const { return output_enabled_ && !pa_off_; }
+
+private:
+    static constexpr int64_t kIdleUs = 10 * 1000000LL;
+    std::mutex pa_mutex_;
+    bool pa_off_ = false;
+    int64_t last_output_us_ = 0;
+    esp_timer_handle_t timer_ = nullptr;
+
+    void CheckAmplifier() {
+        std::lock_guard<std::mutex> lock(pa_mutex_);
+        if (output_enabled_ && !pa_off_ && esp_timer_get_time() - last_output_us_ > kIdleUs) {
+            gpio_set_level(AUDIO_CODEC_PA_PIN, 0);
+            pa_off_ = true;
+        }
+    }
+};
+
 class WaveshareEsp32s3TouchAMOLED1inch75 : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
@@ -456,6 +516,11 @@ private:
     CustomLcdDisplay* display_ = nullptr;
     CustomBacklight* backlight_;
     esp_lcd_panel_handle_t panel_ = nullptr;
+    esp_lcd_panel_io_handle_t panel_io_ = nullptr;
+    int64_t panel_sleep_us_ = 0;
+    // Wake word: mode from NVS, whether it may run now (main task)
+    std::atomic<int> wake_mode_ = BooWakeMode::kAlways;
+    bool wake_allowed_ = true;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
@@ -494,7 +559,7 @@ private:
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(std::min<int>(20, GetBacklight()->brightness())); });
+            GetBacklight()->SetBrightness(std::min<int>(10, GetBacklight()->brightness())); });
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness(); });
@@ -543,8 +608,11 @@ private:
         BooAlarm::SaveSleepStage(2);
         esp_wifi_stop();
         BooAlarm::SaveSleepStage(3);
+        PowerDownImu();
         DisplayLockGuard lock(display_);
         esp_lcd_panel_disp_on_off(panel_, false);
+        PanelCommand(0x10);  // Sleep in: the panel draws almost nothing until the next start
+        vTaskDelay(pdMS_TO_TICKS(10));
         // The LDO of the audio chips stays on: they share the I2C bus with the power chip and
         // would block it without supply, so that the next start could not reach the power chip.
         gpio_set_level(PIN_NUM_TOUCH_RST, 0);
@@ -591,16 +659,46 @@ private:
         esp_deep_sleep_start();
     }
 
+    // Raw command to the panel, the same way the brightness is sent
+    void PanelCommand(uint8_t cmd) {
+        const int lcd_cmd = static_cast<int>((LCD_OPCODE_WRITE_CMD << 24) | (cmd << 8));
+        esp_lcd_panel_io_tx_param(panel_io_, lcd_cmd, nullptr, 0);
+    }
+
+    // Display off alone keeps the controller and its voltage converters running. Sleep in
+    // stops them; the picture memory and all settings (brightness, mirroring) are kept.
+    // The vendor driver's sleep is not used: depending on its version it goes into deep
+    // standby, which loses the settings and needs a full new initialisation. Main task.
+    void SetPanelSleep(bool sleep) {
+        if (sleep) {
+            DisplayLockGuard lock(display_);
+            esp_lcd_panel_disp_on_off(panel_, false);
+            PanelCommand(0x10);  // SLPIN
+            panel_sleep_us_ = esp_timer_get_time();
+            return;
+        }
+        // At least 120 ms between sleep in and sleep out
+        const int64_t wait_ms = 120 - (esp_timer_get_time() - panel_sleep_us_) / 1000;
+        if (wait_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        }
+        {
+            DisplayLockGuard lock(display_);
+            PanelCommand(0x11);  // SLPOUT
+        }
+        vTaskDelay(pdMS_TO_TICKS(120));
+        DisplayLockGuard lock(display_);
+        esp_lcd_panel_disp_on_off(panel_, true);
+        lv_obj_invalidate(lv_screen_active());  // Draw everything again, to be safe
+    }
+
     // Main task
     void SetScreen(bool on) {
         if (screen_off_ != on) {
             return;
         }
         screen_off_ = !on;
-        {
-            DisplayLockGuard lock(display_);
-            esp_lcd_panel_disp_on_off(panel_, on);
-        }
+        SetPanelSleep(!on);
         display_->PauseMotion(!on);
         if (on) {
             esp_timer_stop(rest_timer_);
@@ -826,6 +924,7 @@ private:
         panel_config.vendor_config = (void* )&vendor_config;
         ESP_ERROR_CHECK(esp_lcd_new_panel_co5300(panel_io, &panel_config, &panel));
         panel_ = panel;
+        panel_io_ = panel_io;
         esp_lcd_panel_set_gap(panel, 0x06, 0);
         esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
@@ -951,6 +1050,16 @@ private:
         y = static_cast<int16_t>(data[2] | (data[3] << 8)) * 1000 / 8192;
         z = static_cast<int16_t>(data[4] | (data[5] << 8)) * 1000 / 8192;
         return true;
+    }
+
+    // Before deep sleep: the accelerometer would keep measuring at 62 Hz. The next start sets
+    // it up again.
+    void PowerDownImu() {
+        if (imu_device_ == nullptr) {
+            return;
+        }
+        const uint8_t cmd[] = {0x08, 0x00};  // CTRL7: accelerometer and gyroscope off
+        i2c_master_transmit(imu_device_, cmd, sizeof(cmd), 20);
     }
 
     void LoadOrientationSettings() {
@@ -1206,6 +1315,47 @@ private:
 #endif
     }
 
+    bool OnUsbPower() {
+        return last_discharging_ < 0 ? !pmic_->IsDischarging() : last_discharging_ == 0;
+    }
+
+    void InitializeWakeMode() {
+        wake_mode_ = BooWakeMode::Clamp(Settings("wake", false).GetInt("mode", BooWakeMode::kAlways));
+        wake_allowed_ = BooWakeMode::Allowed(wake_mode_, OnUsbPower());
+        // Before the audio service starts, so that it never listens when it should not
+        Application::GetInstance().GetAudioService().SetWakeWordAllowed(wake_allowed_);
+        ESP_LOGI(TAG, "Wake word mode %d, %s", wake_mode_.load(), wake_allowed_ ? "on" : "off");
+    }
+
+    // Main task: after a mode change or when the USB cable is plugged in or pulled
+    void UpdateWakeWord() {
+        auto& app = Application::GetInstance();
+        auto& audio = app.GetAudioService();
+        const bool allowed = BooWakeMode::Allowed(wake_mode_, OnUsbPower());
+        const auto action = BooWakeMode::Decide(wake_allowed_, allowed,
+                                                app.GetDeviceState() == kDeviceStateIdle);
+        wake_allowed_ = allowed;
+        audio.SetWakeWordAllowed(allowed);
+        if (action == BooWakeMode::Action::kStart) {
+            ESP_LOGI(TAG, "Wake word on");
+            audio.EnableWakeWordDetection(true);
+        } else if (action == BooWakeMode::Action::kStop) {
+            // The microphones and the I2S input stop by themselves after 15 s without use
+            ESP_LOGI(TAG, "Wake word off");
+            audio.EnableWakeWordDetection(false);
+        }
+    }
+
+    // Main task, from the phone app
+    void ChangeWakeMode(int mode) {
+        wake_mode_ = BooWakeMode::Clamp(mode);
+        {
+            Settings settings("wake", true);
+            settings.SetInt("mode", wake_mode_);
+        }
+        UpdateWakeWord();
+    }
+
     // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
@@ -1226,6 +1376,7 @@ public:
         InitializeTca9554();
 #endif
         InitializeAxp2101();
+        InitializeWakeMode();
         InitializeSpi();
         InitializeDisplay();
         InitializeTouch();
@@ -1247,6 +1398,7 @@ public:
                          },
                          [this](int enabled, bool try_now) { ChangeShake(enabled, try_now); },
                          [this](int mode) { ChangeBootMode(mode); },
+                         [this](int mode) { ChangeWakeMode(mode); },
                          [this]() {
                              return "\"finger\":" + BooFinger::GetStatusJson() + ",\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
@@ -1255,7 +1407,8 @@ public:
                                     ",\"power\":{\"battery\":" + (pmic_->HasBattery() ? "true" : "false") +
                                     ",\"usb\":" + (pmic_->HasUsbPower() ? "true" : "false") +
                                     ",\"mv\":" + std::to_string(pmic_->GetBatteryMillivolts()) +
-                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) + "}" +
+                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) +
+                                    ",\"amp\":" + (static_cast<BooAudioCodec*>(GetAudioCodec())->amplifier_on() ? "true" : "false") + "}" +
                                     ",\"orientation\":{\"sensor\":" + (imu_device_ != nullptr ? "true" : "false") +
                                     ",\"mode\":" + std::to_string(orient_mode_) +
                                     ",\"direction\":" + std::to_string(orient_direction_) +
@@ -1265,7 +1418,7 @@ public:
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        static BoxAudioCodec audio_codec(
+        static BooAudioCodec audio_codec(
             i2c_bus_, 
             AUDIO_INPUT_SAMPLE_RATE, 
             AUDIO_OUTPUT_SAMPLE_RATE,
@@ -1278,6 +1431,9 @@ public:
             AUDIO_CODEC_ES8311_ADDR, 
             AUDIO_CODEC_ES7210_ADDR, 
             AUDIO_INPUT_REFERENCE);
+        // Thread-safe once, like the codec itself
+        static const bool amplifier_timer = (audio_codec.StartAmplifierTimer(), true);
+        (void)amplifier_timer;
         return &audio_codec;
     }
 
@@ -1297,6 +1453,7 @@ public:
         {
             power_save_timer_->SetEnabled(discharging);
             last_discharging_ = discharging;
+            Application::GetInstance().Schedule([this]() { UpdateWakeWord(); });
         }
 
         level = pmic_->GetLevel();

@@ -4,6 +4,7 @@
 #include "audio_codec.h"
 #include "boo_alarm.h"
 #include "boo_finger.h"
+#include "boo_wake_mode.h"
 #include "backlight.h"
 #include "assets.h"
 #include "board.h"
@@ -38,6 +39,7 @@ std::function<std::string()> extra_status_;
 std::function<void(int, int, bool)> orientation_;
 std::function<void(int, bool)> shake_;
 std::function<void(int)> boot_mode_;
+std::function<void(int)> wake_mode_;
 
 bool IsAuthorized(httpd_req_t* req) {
     char sent[80] = {};
@@ -80,8 +82,10 @@ std::string GetStatus() {
         }
         cJSON* text = cJSON_CreateString(wake.c_str());
         char* quoted = cJSON_PrintUnformatted(text);
+        const int mode = BooWakeMode::Clamp(Settings("wake", false).GetInt("mode", BooWakeMode::kAlways));
         json += ",\"wake\":{\"text\":" + std::string(quoted != nullptr ? quoted : "\"\"") +
-                ",\"on\":" + (audio.IsWakeWordRunning() ? "true" : "false") + "}";
+                ",\"on\":" + (audio.IsWakeWordRunning() ? "true" : "false") +
+                ",\"mode\":" + std::to_string(mode) + "}";
         cJSON_free(quoted);
         cJSON_Delete(text);
         json += ",\"heap\":{\"internal\":" +
@@ -197,7 +201,8 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"shake":0|1,"shake_test":true,
+// "boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
+// 2 only on USB power),"shake":0|1,"shake_test":true,
 //"alarms":[...],"finger":{"enroll":3}|{"cancel":true}|{"delete":3}|{"clear":true},"reboot":true}.
 // 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
 // running, invalid slot) is answered with 409 and nothing else is changed.
@@ -266,6 +271,8 @@ Applied Apply(const std::string& body) {
     const bool shake_test = cJSON_IsTrue(cJSON_GetObjectItem(root, "shake_test"));
     item = cJSON_GetObjectItem(root, "boot_mode");
     const int boot_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
+    item = cJSON_GetObjectItem(root, "wake_mode");
+    const int wake_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
     std::string wake;
     item = cJSON_GetObjectItem(root, "wake");
     if (cJSON_IsObject(item) && cJSON_IsString(cJSON_GetObjectItem(item, "text")) &&
@@ -305,7 +312,7 @@ Applied Apply(const std::string& body) {
     cJSON_Delete(alarms);
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  shake, shake_test, boot_mode, wake, assets_url]() {
+                  shake, shake_test, boot_mode, wake_mode, wake, assets_url]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -338,6 +345,9 @@ Applied Apply(const std::string& body) {
         }
         if (boot_mode >= 0 && boot_mode_) {
             boot_mode_(boot_mode);
+        }
+        if (wake_mode >= 0 && wake_mode_) {
+            wake_mode_(wake_mode);
         }
         if (!wake.empty()) {
             Settings settings("wake", true);
@@ -413,6 +423,7 @@ void TakeFromStartRequest() {
 void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, int, bool)> orientation,
                       std::function<void(int, bool)> shake, std::function<void(int)> boot_mode,
+                      std::function<void(int)> wake_mode,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     static bool started = false;
@@ -421,6 +432,7 @@ void BooRemote::Start(std::function<void()> wake_up,
     orientation_ = std::move(orientation);
     shake_ = std::move(shake);
     boot_mode_ = std::move(boot_mode);
+    wake_mode_ = std::move(wake_mode);
     if (!started) {
         started = true;
         AddTools();

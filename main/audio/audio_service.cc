@@ -673,6 +673,11 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
 
 void AudioService::EnableWakeWordDetection(bool enable) {
     ESP_LOGD(TAG, "%s wake word detection", enable ? "Enabling" : "Disabling");
+    if (enable && !wake_word_allowed_.load()) {
+        // Load the engine as usual (wake words stay known), but do not listen
+        InitializeAudioEngine();
+        enable = false;
+    }
     if (enable) {
         if (!InitializeAudioEngine()) {
             xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
