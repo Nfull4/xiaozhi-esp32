@@ -210,6 +210,31 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 // 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
 // running, invalid slot) is answered with 409 and nothing else is changed.
 enum class Applied { kInvalid, kBusy, kOk, kOkReboot };
+// What the phone app wants to hear. During a conversation it waits, away from home there always
+// is one, because the wish comes through it. Main task only.
+std::string pending_say;
+int say_tries = 0;
+
+void TrySay() {
+    if (pending_say.empty()) {
+        return;
+    }
+    const std::string url = BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(pending_say));
+    if (Application::GetInstance().PlayNotification(url, "Boo", pending_say, "happy") || ++say_tries > 180) {
+        pending_say.clear();
+        return;
+    }
+    static esp_timer_handle_t timer = nullptr;
+    if (timer == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void*) { Application::GetInstance().Schedule([]() { TrySay(); }); };
+        args.name = "boo_say";
+        esp_timer_create(&args, &timer);
+    }
+    esp_timer_stop(timer);
+    esp_timer_start_once(timer, 1000000);
+}
+
 Applied Apply(const std::string& body);
 
 void RebootSoon() {
@@ -378,8 +403,9 @@ Applied Apply(const std::string& body) {
             pet_(pet);
         }
         if (!say.empty()) {
-            Application::GetInstance().PlayNotification(
-                BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(say)), "Boo", say, "happy");
+            pending_say = say;
+            say_tries = 0;
+            TrySay();
         }
         if (!wake.empty()) {
             Settings settings("wake", true);

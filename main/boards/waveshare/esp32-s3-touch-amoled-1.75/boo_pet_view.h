@@ -125,7 +125,9 @@ public:
         }
         idle_ms_ = 0;
         if (scene_ == Scene::kTraining) {
-            for (int i = 0; i < 3; i++) Rep();
+            rep_ms_ = 0;
+            score_ += 2;  // Shaking is hard work, it counts as three
+            Rep();
         } else if (scene_ == Scene::kNone) {
             StartTraining();
         }
@@ -249,8 +251,10 @@ public:
 
     int scene_id() const { return static_cast<int>(scene_); }
     bool playing() const { return scene_ == Scene::kStars || scene_ == Scene::kTraining; }
+    bool training() const { return visible() && scene_ == Scene::kTraining; }
+    bool busy() const { return scene_ != Scene::kNone; }
     void StartStars() {
-        if (!visible() || scene_ != Scene::kNone) return;
+        if (!visible() || busy()) return;
         const auto r = pet_.MayPlay();
         if (!r.ok()) {
             Do(r);
@@ -455,13 +459,10 @@ private:
         Hide(badge_, true);
         Hide(root_, false);
         Hide(back_, false);
-        scene_ = Scene::kNone;
         level_up_ = false;
         t_ = 0;
-        Hide(prop_, true);
-        Hide(count_arc_, true);
         ClearParticles();
-        OpenMenu(Menu::kMain);
+        Finish();
         BuildScenery();
         Refresh();
         Toast(BooPet::MoodText(pet_.mood()), 2600);
@@ -648,6 +649,9 @@ private:
         scene_ms_ = 0;
         scene_total_ = ms;
         scene_step_ = 0;
+        scene_x_ = 0;  // The scene before may have been broken off
+        lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
+        Hide(prop_, true);
         OpenMenu(Menu::kMain);
         Refresh();
         lv_image_set_scale(prop_, 256);
@@ -662,6 +666,7 @@ private:
 
     void Finish() {
         scene_ = Scene::kNone;
+        scene_x_ = 0;
         Hide(prop_, true);
         Hide(count_arc_, true);
         for (int i = 0; i < kMeters; i++) {

@@ -14,7 +14,7 @@ public:
     static constexpr int64_t kPauseMs = 4000;   // after a reaction
 
     // x, y, z in mg, about every 33 ms. Returns true once per shaking.
-    bool Update(int x, int y, int z, int64_t now_ms) {
+    bool Update(int x, int y, int z, int64_t now_ms, int64_t pause_ms = kPauseMs) {
         const float a[3] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
         if (!started_) {
             started_ = true;
@@ -51,7 +51,7 @@ public:
             return false;
         }
         count_ = 0;
-        pause_until_ms_ = now_ms + kPauseMs;
+        pause_until_ms_ = now_ms + pause_ms;
         return true;
     }
 

@@ -174,6 +174,7 @@ private:
     bool pet_dirty_ = false;
     bool pet_face_ = false;    // SetEmotion comes from the pet itself
     bool pet_paused_ = false;  // The screen is off
+    std::atomic<bool> pet_training_{false};
     bool pet_remind_ = true;   // Thought bubble on the normal screen
     std::string emotion_ = "neutral";  // What the normal screen wants to show
     std::string pet_text_;
@@ -413,7 +414,14 @@ public:
 
     void ShowPet(bool on) {
         DisplayLockGuard lock(this);
-        if (pet_view_ == nullptr || pet_view_->active() == on) {
+        if (pet_view_ == nullptr) {
+            return;
+        }
+        const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if (on && idle) {
+            SetChatMessage("system", "");  // An old message would keep the pet away
+        }
+        if (pet_view_->active() == on) {
             return;
         }
         AdvancePet();
@@ -421,6 +429,9 @@ public:
             gesture_.Stop();
         }
         pet_view_->SetActive(on);
+        if (on && !idle) {
+            pet_view_->Suspend(true);  // Comes as soon as the conversation is over
+        }
         pet_slowest_ms_ = 0;
         pet_step_us_ = 0;
         ArrangePet();
@@ -432,6 +443,8 @@ public:
             pet_view_->OnTap(x, y);
         }
     }
+
+    bool pet_training() const { return pet_training_; }
 
     bool PetShake() {
         DisplayLockGuard lock(this);
@@ -474,6 +487,9 @@ public:
             if (r.ok()) {
                 if (!pet_view_->visible()) {
                     return pet_text_ = "Wisch auf meinem Bildschirm nach rechts, dann spielen wir.";
+                }
+                if (pet_view_->busy()) {
+                    return pet_text_ = "Moment, ich bin gleich so weit.";
                 }
                 action == "sterne" ? pet_view_->StartStars() : pet_view_->StartTraining();
                 return pet_text_ = action == "sterne" ? "Los, fang die Sterne auf meinem Bildschirm!"
@@ -700,8 +716,15 @@ private:
             return;
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
-        if (pet_view_->active() && pet_view_->visible() != idle) {
-            pet_view_->Suspend(!idle);
+        // A reminder that could only be shown as text stays readable
+        const bool text = bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        const bool free = idle && !text;
+        pet_training_ = pet_view_->training();
+        if (pet_view_->active() && pet_view_->visible() != free) {
+            if (free) {
+                gesture_.Stop();  // Both would move the figure
+            }
+            pet_view_->Suspend(!free);
             ArrangePet();
         }
         pet_view_->ShowBadge(idle && pet_remind_);
@@ -1446,7 +1469,8 @@ private:
             int y = 0;
             int z = 0;
             const bool measured = ReadAccel(x, y, z);
-            if (measured && shake.Update(x, y, z, esp_timer_get_time() / 1000) && shake_enabled_) {
+            if (measured && shake.Update(x, y, z, esp_timer_get_time() / 1000,
+                                         display_->pet_training() ? 600 : BooShakeDetector::kPauseMs) && shake_enabled_) {
                 ESP_LOGI(TAG, "Shaken");
                 Application::GetInstance().Schedule([this]() { OnShaken(); });
             }
@@ -1718,7 +1742,7 @@ private:
             display_->ChangePet(command.scene, command.sound, command.remind, command.restart);
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
-        if (command.show >= 0 && (idle || command.show == 0)) {
+        if (command.show >= 0) {
             display_->ShowPet(command.show != 0);
         }
         if (!command.action.empty()) {
@@ -1771,6 +1795,50 @@ public:
         InitializeOfflineTimer();
     }
 
+    // In small steps: one long expression would need more stack than the web server has to spare
+    std::string StatusJson() {
+        std::string json = "\"pet\":";
+        json.reserve(1600);
+        json += display_->PetJson();
+        json += ",\"finger\":";
+        json += BooFinger::GetStatusJson();
+        json += ",\"alarms\":";
+        json += BooAlarm::GetStatusJson();
+        const auto number = [&json](const char* before, long value) {
+            char text[16];
+            snprintf(text, sizeof(text), "%ld", value);
+            json += before;
+            json += text;
+        };
+        const auto flag = [&json](const char* before, bool value) {
+            json += before;
+            json += value ? "true" : "false";
+        };
+        number(",\"boot_mode\":", boot_mode_);
+        flag(",\"screen_off\":", screen_off_);
+        flag(",\"shake\":{\"on\":", shake_enabled_);
+        number(",\"count\":", shake_count_);
+        number("},\"touch\":{\"interrupts\":", touch_interrupts_);
+        number(",\"taps\":", touch_taps_);
+        number(",\"failures\":", touch_failures_);
+        number(",\"x\":", last_touch_x_);
+        number(",\"y\":", last_touch_y_);
+        number(",\"dx\":", last_touch_dx_);
+        number("},\"i2c_failures\":", I2cDevice::failures());
+        flag(",\"power\":{\"battery\":", pmic_->HasBattery());
+        flag(",\"usb\":", pmic_->HasUsbPower());
+        number(",\"mv\":", pmic_->GetBatteryMillivolts());
+        number(",\"gauge\":", pmic_->GetBatteryLevel());
+        flag(",\"amp\":", static_cast<BooAudioCodec*>(GetAudioCodec())->amplifier_on());
+        flag("},\"orientation\":{\"sensor\":", imu_device_ != nullptr);
+        number(",\"mode\":", orient_mode_);
+        number(",\"direction\":", orient_direction_);
+        number(",\"tilt\":", orient_raw_ < 0 ? -1 : BooOrientation::Wrap360(orient_direction_ * (orient_raw_ - orient_offset_)));
+        number(",\"shown\":", orient_shown_);
+        number("},\"stack_free\":", uxTaskGetStackHighWaterMark(nullptr));
+        return json;
+    }
+
     virtual void StartNetwork() override {
         WifiBoard::StartNetwork();
         InitializeOrientation();
@@ -1784,25 +1852,7 @@ public:
                          [this](int mode) { ChangeBootMode(mode); },
                          [this](int mode) { ChangeWakeMode(mode); },
                          [this](const BooRemote::PetCommand& command) { ChangePet(command); },
-                         [this]() {
-                             return "\"pet\":" + display_->PetJson() + ",\"finger\":" + BooFinger::GetStatusJson() + ",\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
-                                    ",\"taps\":" + std::to_string(touch_taps_) +
-                                    ",\"failures\":" + std::to_string(touch_failures_) +
-                                    ",\"x\":" + std::to_string(last_touch_x_) +
-                                    ",\"y\":" + std::to_string(last_touch_y_) +
-                                    ",\"dx\":" + std::to_string(last_touch_dx_) +
-                                    "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +
-                                    ",\"power\":{\"battery\":" + (pmic_->HasBattery() ? "true" : "false") +
-                                    ",\"usb\":" + (pmic_->HasUsbPower() ? "true" : "false") +
-                                    ",\"mv\":" + std::to_string(pmic_->GetBatteryMillivolts()) +
-                                    ",\"gauge\":" + std::to_string(pmic_->GetBatteryLevel()) +
-                                    ",\"amp\":" + (static_cast<BooAudioCodec*>(GetAudioCodec())->amplifier_on() ? "true" : "false") + "}" +
-                                    ",\"orientation\":{\"sensor\":" + (imu_device_ != nullptr ? "true" : "false") +
-                                    ",\"mode\":" + std::to_string(orient_mode_) +
-                                    ",\"direction\":" + std::to_string(orient_direction_) +
-                                    ",\"tilt\":" + std::to_string(orient_raw_ < 0 ? -1 : BooOrientation::Wrap360(orient_direction_ * (orient_raw_ - orient_offset_))) +
-                                    ",\"shown\":" + std::to_string(orient_shown_) + "}";
-                         });
+                         [this]() { return StatusJson(); });
     }
 
     virtual AudioCodec* GetAudioCodec() override {
