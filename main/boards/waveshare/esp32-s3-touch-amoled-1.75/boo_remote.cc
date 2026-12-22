@@ -272,7 +272,11 @@ Applied Apply(const std::string& body) {
     item = cJSON_GetObjectItem(root, "boot_mode");
     const int boot_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
     item = cJSON_GetObjectItem(root, "wake_mode");
-    const int wake_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
+    // Out of range is ignored, never taken as "off"
+    const int wake_mode = cJSON_IsNumber(item) && item->valueint >= BooWakeMode::kOff &&
+                                  item->valueint <= BooWakeMode::kUsbOnly
+                              ? item->valueint
+                              : -1;
     std::string wake;
     item = cJSON_GetObjectItem(root, "wake");
     if (cJSON_IsObject(item) && cJSON_IsString(cJSON_GetObjectItem(item, "text")) &&

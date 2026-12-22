@@ -473,21 +473,31 @@ public:
     virtual void EnableOutput(bool enable) override {
         std::lock_guard<std::mutex> lock(pa_mutex_);
         BoxAudioCodec::EnableOutput(enable);  // Opening switches the amplifier on, closing off
-        pa_off_ = false;
+        if (enable) {
+            gpio_set_level(AUDIO_CODEC_PA_PIN, 1);  // Also if it was open already: flag and pin agree
+        }
+        pa_off_ = false;  // Closed: the codec has switched it off, output_enabled_ says so
         last_output_us_ = esp_timer_get_time();
     }
 
     virtual void OutputData(std::vector<int16_t>& data) override {
-        {
-            std::lock_guard<std::mutex> lock(pa_mutex_);
-            last_output_us_ = esp_timer_get_time();
-            if (pa_off_ && output_enabled_) {
-                gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
-                pa_off_ = false;
-                vTaskDelay(pdMS_TO_TICKS(5));  // Let the amplifier start
-            }
+        if (WakeAmplifier()) {
+            vTaskDelay(pdMS_TO_TICKS(30));  // Let the amplifier start, without holding the lock
         }
         BoxAudioCodec::OutputData(data);
+    }
+
+    // Before sound is expected (a conversation, a notification): no start delay later.
+    // Returns true if the amplifier was off.
+    bool WakeAmplifier() {
+        std::lock_guard<std::mutex> lock(pa_mutex_);
+        last_output_us_ = esp_timer_get_time();
+        if (!pa_off_ || !output_enabled_) {
+            return false;
+        }
+        gpio_set_level(AUDIO_CODEC_PA_PIN, 1);
+        pa_off_ = false;
+        return true;
     }
 
     bool amplifier_on() const { return output_enabled_ && !pa_off_; }
@@ -495,12 +505,21 @@ public:
 private:
     static constexpr int64_t kIdleUs = 10 * 1000000LL;
     std::mutex pa_mutex_;
-    bool pa_off_ = false;
+    std::atomic<bool> pa_off_ = false;  // Read without the lock by the status
     int64_t last_output_us_ = 0;
     esp_timer_handle_t timer_ = nullptr;
 
+    // esp_timer task: never wait for the lock, the next tick tries again
     void CheckAmplifier() {
-        std::lock_guard<std::mutex> lock(pa_mutex_);
+        std::unique_lock<std::mutex> lock(pa_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return;
+        }
+        // Only in idle: in a conversation or a notification the next sentence comes soon
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            last_output_us_ = esp_timer_get_time();
+            return;
+        }
         if (output_enabled_ && !pa_off_ && esp_timer_get_time() - last_output_us_ > kIdleUs) {
             gpio_set_level(AUDIO_CODEC_PA_PIN, 0);
             pa_off_ = true;
@@ -521,6 +540,7 @@ private:
     // Wake word: mode from NVS, whether it may run now (main task)
     std::atomic<int> wake_mode_ = BooWakeMode::kAlways;
     bool wake_allowed_ = true;
+    std::atomic<int> usb_power_ = -1;  // -1: not read yet
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     int64_t last_tap_ms_ = 0;
@@ -1316,7 +1336,10 @@ private:
     }
 
     bool OnUsbPower() {
-        return last_discharging_ < 0 ? !pmic_->IsDischarging() : last_discharging_ == 0;
+        if (usb_power_ < 0) {
+            usb_power_ = pmic_->HasUsbPower() ? 1 : 0;
+        }
+        return usb_power_ == 1;
     }
 
     void InitializeWakeMode() {
@@ -1453,6 +1476,9 @@ public:
         {
             power_save_timer_->SetEnabled(discharging);
             last_discharging_ = discharging;
+        }
+        const int usb = pmic_->HasUsbPower() ? 1 : 0;
+        if (usb_power_.exchange(usb) != usb) {
             Application::GetInstance().Schedule([this]() { UpdateWakeWord(); });
         }
 
@@ -1467,6 +1493,8 @@ public:
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
+            // Sound follows soon: switch the amplifier on now, not with the first syllable
+            static_cast<BooAudioCodec*>(GetAudioCodec())->WakeAmplifier();
             if (screen_off_) {
                 // A conversation, a reminder or an update starts
                 Application::GetInstance().Schedule([this]() { SetScreen(true); });

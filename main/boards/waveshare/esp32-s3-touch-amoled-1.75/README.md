@@ -24,9 +24,9 @@ host test: `g++ -std=c++17 -I. tests/boo_finger_test.cc -o /tmp/t && /tmp/t`.
 ## Boo: wake word mode and power saving (2.16)
 
 `/boo/set` and `self.boo.set` accept `{"wake_mode":0|1|2}`: 0 off, 1 always (default), 2 only while
-USB power is present. Stored in NVS namespace `wake`, key `mode`. Without the wake word the audio
+USB power is present (VBUS of the power chip). Stored in NVS namespace `wake`, key `mode`. Without the wake word the audio
 engine stops listening and the microphones, the I2S input and the codec close after 15 s; tapping
 the screen and the BOOT button still start a conversation. Status: `"wake":{"text":...,"on":bool,"mode":n}`,
-`"power":{...,"amp":bool}` shows whether the speaker amplifier is on (it is switched off after 10 s
-without sound). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
+`"power":{...,"amp":bool}` shows whether the speaker amplifier is on (in idle it is switched off after 10 s
+without sound, and on again before a conversation or notification). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
 switches the motion sensor off. Host test: `g++ -std=c++17 -I. tests/boo_wake_mode_test.cc -o /tmp/w && /tmp/w`.
