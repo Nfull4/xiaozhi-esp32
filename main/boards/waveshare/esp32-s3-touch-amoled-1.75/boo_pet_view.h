@@ -288,6 +288,7 @@ private:
 
     static constexpr int kButtons = 7;
     static constexpr int kMeters = 6;
+    static constexpr int kCountDots = 30;
     static constexpr int kParticles = 14;
     static constexpr int kDecor = 7;
     static constexpr int kFigureY = -20;  // The figure stands higher than on the normal screen
@@ -375,10 +376,24 @@ private:
         for (int i = 0; i < kMeters; i++) {
             // Left side from the bottom up, then the right side from the top down
             const int from = i < 3 ? 167 + 27 * i : (295 + 27 * (i - 3)) % 360;
-            lv_obj_t* a = lv_arc_create(root_);
+            // A window around the piece of the ring. Without it LVGL works through the whole circle
+            // whenever the figure in the middle moves, and that takes most of the time.
+            double left = 466, top = 466, right = 0, bottom = 0;
+            for (int g = from; g <= from + 24; g += 4) {
+                const double px = 233 + 225 * std::cos(g * kPi / 180), py = 233 + 225 * std::sin(g * kPi / 180);
+                left = std::min(left, px), right = std::max(right, px);
+                top = std::min(top, py), bottom = std::max(bottom, py);
+            }
+            const int wx = static_cast<int>(left) - 10, wy = static_cast<int>(top) - 10;
+            lv_obj_t* window = lv_obj_create(root_);
+            lv_obj_remove_style_all(window);
+            lv_obj_remove_flag(window, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_pos(window, wx, wy);
+            lv_obj_set_size(window, static_cast<int>(right) + 11 - wx, static_cast<int>(bottom) + 11 - wy);
+            lv_obj_t* a = lv_arc_create(window);
             lv_obj_remove_style_all(a);
             lv_obj_set_size(a, 458, 458);
-            lv_obj_center(a);
+            lv_obj_set_pos(a, 4 - wx, 4 - wy);
             lv_arc_set_bg_angles(a, from, (from + 24) % 360);
             lv_arc_set_range(a, 0, 100);
             // Both sides fill upwards
@@ -417,18 +432,18 @@ private:
             Hide(p.obj, true);
         }
 
-        count_arc_ = lv_arc_create(root_);
-        lv_obj_remove_style_all(count_arc_);
-        lv_obj_set_size(count_arc_, 458, 458);
-        lv_obj_center(count_arc_);
-        lv_arc_set_rotation(count_arc_, 270);
-        lv_arc_set_bg_angles(count_arc_, 0, 360);
-        lv_arc_set_range(count_arc_, 0, 1000);
-        lv_obj_set_style_arc_width(count_arc_, 9, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_rounded(count_arc_, true, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_color(count_arc_, lv_color_hex(0xE8B45A), LV_PART_INDICATOR);
-        lv_obj_set_style_arc_opa(count_arc_, LV_OPA_COVER, LV_PART_INDICATOR);
-        Hide(count_arc_, true);
+        // The time left in a game, as dots: a closed ring would lie over the whole picture
+        count_ = lv_obj_create(root_);
+        lv_obj_remove_style_all(count_);
+        lv_obj_set_size(count_, 466, 466);
+        lv_obj_remove_flag(count_, LV_OBJ_FLAG_SCROLLABLE);
+        for (int i = 0; i < kCountDots; i++) {
+            count_dot_[i] = Circle(count_, 13, 0xE8B45A);
+            const double angle = (i + 0.5) * 2 * kPi / kCountDots - kPi / 2;
+            lv_obj_set_pos(count_dot_[i], static_cast<int>(std::lround(226.5 + 223 * std::cos(angle))),
+                           static_cast<int>(std::lround(226.5 + 223 * std::sin(angle))));
+        }
+        Hide(count_, true);
 
         for (int i = 0; i < kButtons; i++) {
             button_[i] = Circle(root_, 58, 0x1B2632);
@@ -657,10 +672,22 @@ private:
         lv_image_set_scale(prop_, 256);
         lv_image_set_rotation(prop_, 0);
         const bool timed = scene == Scene::kStars || scene == Scene::kTraining;
-        Hide(count_arc_, !timed);
+        Hide(count_, !timed);
         for (int i = 0; i < kMeters; i++) {
             Hide(meter_[i], timed);
             Hide(meter_icon_[i], timed);
+        }
+    }
+
+    // The dots go out clockwise from the top
+    void ShowCount(int t) {
+        const int gone = std::clamp(t * kCountDots / std::max(1, scene_total_), 0, kCountDots);
+        if (gone == count_shown_) {
+            return;
+        }
+        count_shown_ = gone;
+        for (int i = 0; i < kCountDots; i++) {
+            lv_obj_set_style_bg_color(count_dot_[i], lv_color_hex(i < gone ? 0x232E3A : 0xE8B45A), 0);
         }
     }
 
@@ -668,7 +695,7 @@ private:
         scene_ = Scene::kNone;
         scene_x_ = 0;
         Hide(prop_, true);
-        Hide(count_arc_, true);
+        Hide(count_, true);
         for (int i = 0; i < kMeters; i++) {
             Hide(meter_[i], false);
             Hide(meter_icon_[i], false);
@@ -767,7 +794,7 @@ private:
                 break;
             }
             case Scene::kStars:
-                lv_arc_set_value(count_arc_, 1000 - t * 1000 / scene_total_);
+                ShowCount(t);
                 if ((target_ms_ -= ms) <= 0) {
                     NewStar();
                 }
@@ -779,7 +806,7 @@ private:
                 }
                 break;
             case Scene::kTraining: {
-                lv_arc_set_value(count_arc_, 1000 - t * 1000 / scene_total_);
+                ShowCount(t);
                 rep_ms_ = std::max(0, rep_ms_ - ms);
                 Hide(prop_, false);
                 lv_image_set_scale(prop_, 440);
@@ -1145,9 +1172,11 @@ private:
     lv_obj_t *back_ = nullptr, *root_ = nullptr, *tint_ = nullptr;
     lv_obj_t *decor_[kDecor] = {}, *meter_[kMeters] = {}, *meter_icon_[kMeters] = {};
     lv_obj_t *pile_[BooPet::kMaxPiles] = {}, *bubble_ = nullptr, *bubble_icon_ = nullptr, *bubble_dot_[2] = {};
-    lv_obj_t *prop_ = nullptr, *count_arc_ = nullptr, *toast_ = nullptr;
+    lv_obj_t *prop_ = nullptr, *count_ = nullptr, *toast_ = nullptr;
     lv_obj_t *button_[kButtons] = {}, *button_icon_[kButtons] = {};
     uint32_t meter_color_[kMeters] = {};
+    lv_obj_t* count_dot_[kCountDots] = {};
+    int count_shown_ = -1;
     int button_x_[kButtons] = {}, button_y_[kButtons] = {}, button_count_ = 0;
     int decor_x_[kDecor] = {}, decor_y_[kDecor] = {}, decor_turn_ = 0, shown_scenery_ = 0;
     Particle particles_[kParticles];

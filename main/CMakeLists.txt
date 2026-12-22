@@ -1300,6 +1300,8 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
         if(lvgl_lib)
             target_include_directories(${lvgl_lib} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/display")
+            # Drawing is the busiest part of the picture: speed instead of size
+            target_compile_options(${lvgl_lib} PRIVATE -O2)
             if(CONFIG_SPIRAM)
                 target_compile_definitions(${lvgl_lib} PRIVATE
                     "LV_MEM_POOL_INCLUDE=\"lvgl_psram_pool.h\"")
