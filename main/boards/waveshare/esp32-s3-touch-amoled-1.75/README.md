@@ -31,6 +31,13 @@ the screen and the BOOT button still start a conversation. Status: `"wake":{"tex
 without sound, and on again before a conversation or notification). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
 switches the motion sensor off. Host test: `g++ -std=c++17 -I. tests/boo_wake_mode_test.cc -o /tmp/w && /tmp/w`.
 
+## Without a network (2.18)
+
+If no known network answers within 15 s, the device becomes idle anyway and opens the pet mode. It
+searches again every 3 (later 10) minutes for up to a minute and then goes through the normal start.
+A tap on the usual screen searches at once, a second tap after "Kein Netz gefunden" enters the Wi-Fi
+setup. `{"offline_test":1}` in `/boo/set` makes the next start act as if there were no network.
+
 ## Pet mode (2.17)
 
 Swipe sideways on the screen to open or leave it. `boo_pet.h` holds the rules (host test

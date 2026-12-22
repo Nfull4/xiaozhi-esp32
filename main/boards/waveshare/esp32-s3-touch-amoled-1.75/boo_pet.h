@@ -13,6 +13,8 @@
 // ill and sad, medicine and care bring it back. Texts are German, the figure speaks itself.
 class BooPet {
 public:
+    static constexpr int64_t kValidClock = 1700000000;  // Before that nobody told the time yet
+
     enum class Mood {
         kHappy, kContent, kSleeping, kSick, kOverfed, kToilet, kHungry, kTired, kDirty, kLonely,
         kBored, kAngry
@@ -393,7 +395,6 @@ public:
     }
 
 private:
-    static constexpr int64_t kValidClock = 1700000000;
 
     static float Limit(double v) { return static_cast<float>(std::clamp(v, 0.0, 100.0)); }
     static int Whole(double v, int max = 10000000) {

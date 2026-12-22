@@ -1,6 +1,7 @@
 #ifndef _APPLICATION_H_
 #define _APPLICATION_H_
 
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
@@ -120,6 +121,11 @@ public:
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
+    // Without a network: become idle, but without a connection to the server. As soon as a
+    // network appears, the normal start follows. Main task. False: not possible in this state.
+    bool StartOffline();
+    void LeaveOffline() { offline_ = false; }  // For the Wi-Fi setup
+    bool IsOffline() const { return offline_.load(); }
     void SendMcpMessage(const std::string& payload);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
@@ -176,6 +182,7 @@ private:
 
     bool has_server_time_ = false;
     bool startup_completed_ = false;
+    std::atomic<bool> offline_{false};
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;

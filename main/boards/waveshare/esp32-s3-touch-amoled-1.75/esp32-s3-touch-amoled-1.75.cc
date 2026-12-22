@@ -183,6 +183,7 @@ private:
     int64_t pet_advanced_us_ = -60 * 1000000LL;
     int pet_slowest_ms_ = 0;  // Longest time between two pictures, for the status
     int pet_steps_ = 0;
+    int64_t pet_base_ = 0;  // Replaces the clock as long as nobody told the time
     float pet_average_ms_ = 0;
 
     // Pictures come in different sizes. Fill the space below the status line, never enlarge.
@@ -448,6 +449,15 @@ public:
         }
     }
 
+    void PetSay(const char* text, int ms) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ != nullptr) {
+            pet_view_->Say(text, ms);
+        }
+    }
+
+    int pet_average_ms() const { return static_cast<int>(pet_average_ms_); }
+
     bool pet_training() const { return pet_training_; }
 
     bool PetShake() {
@@ -511,7 +521,7 @@ public:
     void ChangePet(int scene, int sound, int remind, bool restart) {
         DisplayLockGuard lock(this);
         if (restart) {
-            pet_.Restart(time(nullptr));
+            pet_.Restart(PetNow());
             pet_text_ = "Hallo, da bin ich!";
         }
         if (scene >= 0) {
@@ -532,7 +542,7 @@ public:
     std::string PetJson() {
         DisplayLockGuard lock(this);
         AdvancePet();
-        std::string json = pet_.Json(time(nullptr));
+        std::string json = pet_.Json(PetNow());
         json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
                 ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
                 ",\"takt_ms\":" + std::to_string(static_cast<int>(pet_average_ms_)) + ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
@@ -698,9 +708,23 @@ private:
         lv_timer_set_period(pet_timer_, visible ? kPetFastMs : kPetSlowMs);
     }
 
+    // The time comes from the server. Without it the pet lives on from its last known moment.
+    int64_t PetNow() {
+        const int64_t now = time(nullptr);
+        if (now >= BooPet::kValidClock) {
+            return now;
+        }
+        const int64_t uptime = esp_timer_get_time() / 1000000;
+        if (pet_base_ == 0) {
+            constexpr int64_t kNeverHeard = 1797900000;  // December 2026
+            pet_base_ = (pet_.state().last > 0 ? pet_.state().last : kNeverHeard) - uptime;
+        }
+        return pet_base_ + uptime;
+    }
+
     void AdvancePet() {
         pet_advanced_us_ = esp_timer_get_time();
-        pet_.Advance(time(nullptr));
+        pet_.Advance(PetNow());
     }
 
     // LVGL task, the lock is held
@@ -722,7 +746,9 @@ private:
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
         // A reminder that could only be shown as text stays readable
         const bool text = bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
-        const bool free = idle && !text;
+        // Found a network while playing: the start with the server runs behind the pet
+        const bool joining = Application::GetInstance().GetDeviceState() == kDeviceStateActivating;
+        const bool free = (idle || (joining && pet_view_->visible())) && !text;
         pet_training_ = pet_view_->training();
         if (pet_view_->active() && pet_view_->visible() != free) {
             if (free) {
@@ -885,6 +911,19 @@ private:
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
+    esp_timer_handle_t network_timer_ = nullptr;
+    bool offline_test_ = false;
+    bool searching_ = false;
+    bool pet_opened_ = false;           // By the device, not by hand
+    int search_ticks_ = 0;
+    int search_change_ = 0;
+    int64_t setup_offer_until_us_ = 0;  // Another tap enters the Wi-Fi setup
+    int64_t asked_until_us_ = 0;
+    int64_t offline_since_us_ = 0;
+    int offline_count_ = 0;             // For the status: how the last time without network was
+    int offline_seconds_ = 0;
+    int offline_pet_ms_ = 0;
+    bool offline_pet_ = false;
     // Fingerprint: report to the server once the network is there (also after deep sleep)
     esp_timer_handle_t finger_timer_ = nullptr;
     bool finger_pending_ = false;  // Main task
@@ -1089,6 +1128,10 @@ private:
         auto& app = Application::GetInstance();
         if (boot_mode_ == kBootTalk) {
             SetScreen(true);
+            if (app.IsOffline()) {
+                AskForNetwork();
+                return;
+            }
             app.ToggleChatState();
             return;
         }
@@ -1130,9 +1173,146 @@ private:
         });
     }
 
+    // ---------------------------------------------------------------- without a network
+    virtual int ConnectTimeoutSeconds() const override { return 15; }
+
+    virtual bool PretendNoNetwork() override { return offline_test_; }
+
+    // Timer task. The search goes on for a while, only the waiting ends.
+    virtual bool OnConnectTimeout() override {
+        Application::GetInstance().Schedule([this]() { GoOffline(); });
+        return true;
+    }
+
+    // Main task
+    void GoOffline() {
+        auto& wifi = WifiManager::GetInstance();
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if (wifi.IsConnected() || wifi.IsConfigMode()) {
+            return;
+        }
+        if (!app.StartOffline()) {
+            if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+                wifi.StopStation();
+                StartWifiConfigMode();
+            }
+            return;
+        }
+        offline_since_us_ = esp_timer_get_time();
+        offline_count_ = offline_count_ + 1;
+        search_ticks_ = 0;
+        search_change_ = 2;
+        searching_ = true;
+        UpdateWakeWord();  // Nobody could answer
+        if (!screen_off_ && !display_->PetVisible()) {
+            display_->ShowPet(true);
+            pet_opened_ = true;
+        }
+        display_->PetSay("Kein Netz. Spielen wir!", 3500);
+    }
+
+    void StartSearch() {
+        offline_test_ = false;
+        WifiManager::GetInstance().StopStation();  // Begin anew, the pauses between scans grow
+        WifiManager::GetInstance().StartStation();
+        searching_ = true;
+        search_change_ = search_ticks_ + 2;
+    }
+
+    // Main task, every 30 s: search for up to a minute, then rest three minutes, after half an
+    // hour ten. Searching all the time would cost more than everything else.
+    void SearchTick() {
+        if (!Application::GetInstance().IsOffline() || WifiManager::GetInstance().IsConnected()) {
+            return;
+        }
+        if (++search_ticks_ < search_change_) {
+            return;
+        }
+        if (searching_) {
+            WifiManager::GetInstance().StopStation();
+            searching_ = false;
+            search_change_ = search_ticks_ + (search_ticks_ < 60 ? 6 : 20);
+        } else {
+            StartSearch();
+        }
+    }
+
+    // Main task: the user wants to talk, but there is no network
+    void AskForNetwork() {
+        if (screen_off_) {
+            return;
+        }
+        const int64_t now = esp_timer_get_time();
+        if (now < setup_offer_until_us_) {
+            setup_offer_until_us_ = 0;
+            esp_timer_stop(network_timer_);
+            Application::GetInstance().LeaveOffline();
+            EnterWifiConfigMode();
+            return;
+        }
+        if (now < asked_until_us_) {
+            return;
+        }
+        asked_until_us_ = now + 20 * 1000000LL;
+        display_->SetChatMessage("system", "Ich suche ein Netz …");
+        esp_timer_stop(network_timer_);
+        esp_timer_start_once(network_timer_, 20 * 1000000ULL);
+        StartSearch();
+    }
+
+    // Main task, 20 s after the question and again a minute later
+    void NetworkAnswer() {
+        const bool offline = Application::GetInstance().IsOffline();
+        if (offline && setup_offer_until_us_ == 0) {
+            if (display_->PetVisible()) {
+                return;  // Went back to playing
+            }
+            display_->SetChatMessage("system", "Kein Netz gefunden. Noch einmal tippen: WLAN einrichten");
+            setup_offer_until_us_ = esp_timer_get_time() + 40 * 1000000LL;
+            esp_timer_start_once(network_timer_, 40 * 1000000ULL);
+            return;
+        }
+        setup_offer_until_us_ = 0;
+        if (offline && !display_->PetVisible()) {
+            display_->SetChatMessage("system", "");
+        }
+    }
+
+    virtual void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback([this, callback](NetworkEvent event, const std::string& data) {
+            auto& app = Application::GetInstance();
+            const bool back = event == NetworkEvent::Connected && app.IsOffline();
+            callback(event, data);
+            if (back) {
+                app.Schedule([this]() { BackOnline(); });  // Runs after the event was handled
+            }
+        });
+    }
+
+    // Main task: the first conversation is possible again soon
+    void BackOnline() {
+        esp_timer_stop(network_timer_);
+        setup_offer_until_us_ = 0;
+        asked_until_us_ = 0;
+        searching_ = false;
+        offline_seconds_ = static_cast<int>((esp_timer_get_time() - offline_since_us_) / 1000000);
+        offline_pet_ms_ = display_->pet_average_ms();
+        offline_pet_ = display_->PetVisible();
+        UpdateWakeWord();
+        if (pet_opened_) {
+            pet_opened_ = false;  // Nobody touched it, so show the usual face
+            display_->ShowPet(false);
+        }
+    }
+
     // Laeuft alle 30 s. Ohne Netz: alle 2 Minuten neu verbinden (nach 10 Minuten seltener),
     // im Akkubetrieb nach 10 Minuten ausschalten.
     void CheckOffline() {
+        if (Application::GetInstance().IsOffline()) {
+            Application::GetInstance().Schedule([this]() { SearchTick(); });
+            return;
+        }
         if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) {
             offline_checks_ = 0;
             return;
@@ -1153,6 +1333,14 @@ private:
     }
 
     void InitializeOfflineTimer() {
+        esp_timer_create_args_t answer = {};
+        answer.callback = [](void* arg) {
+            Application::GetInstance().Schedule(
+                [arg]() { static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->NetworkAnswer(); });
+        };
+        answer.arg = this;
+        answer.name = "network_answer";
+        ESP_ERROR_CHECK(esp_timer_create(&answer, &network_timer_));
         esp_timer_create_args_t args = {};
         args.callback = [](void* arg) {
             static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg)->CheckOffline();
@@ -1582,6 +1770,7 @@ private:
         last_touch_dx_ = dx;
         if (display_->PetVisible()) {
             app.Schedule([this, swipe, start_x, start_y]() {
+                pet_opened_ = false;
                 power_save_timer_->WakeUp();
                 swipe ? display_->ShowPet(false) : display_->PetTap(start_x, start_y);
             });
@@ -1604,6 +1793,13 @@ private:
         }
         last_tap_ms_ = now_ms;
         auto& app = Application::GetInstance();
+        if (app.IsOffline()) {
+            app.Schedule([this]() {
+                power_save_timer_->WakeUp();
+                AskForNetwork();
+            });
+            return;
+        }
         // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
         app.Schedule([this]() {
             power_save_timer_->WakeUp();
@@ -1718,7 +1914,7 @@ private:
     void UpdateWakeWord() {
         auto& app = Application::GetInstance();
         auto& audio = app.GetAudioService();
-        const bool allowed = BooWakeMode::Allowed(wake_mode_, OnUsbPower());
+        const bool allowed = BooWakeMode::Allowed(wake_mode_, OnUsbPower()) && !app.IsOffline();
         const auto action = BooWakeMode::Decide(wake_allowed_, allowed,
                                                 app.GetDeviceState() == kDeviceStateIdle);
         wake_allowed_ = allowed;
@@ -1842,11 +2038,22 @@ public:
         number(",\"direction\":", orient_direction_);
         number(",\"tilt\":", orient_raw_ < 0 ? -1 : BooOrientation::Wrap360(orient_direction_ * (orient_raw_ - orient_offset_)));
         number(",\"shown\":", orient_shown_);
+        number("},\"offline\":{\"count\":", offline_count_);
+        number(",\"seconds\":", offline_seconds_);
+        number(",\"takt_ms\":", offline_pet_ms_);
+        flag(",\"pet\":", offline_pet_);
         number("},\"stack_free\":", uxTaskGetStackHighWaterMark(nullptr));
         return json;
     }
 
     virtual void StartNetwork() override {
+        {
+            Settings settings("display", true);
+            offline_test_ = settings.GetInt("offline_test", 0) != 0;
+            if (offline_test_) {
+                settings.EraseKey("offline_test");
+            }
+        }
         WifiBoard::StartNetwork();
         InitializeOrientation();
         Application::GetInstance().SetAlarmsHandler(BooAlarm::SetFromJson);

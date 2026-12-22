@@ -205,7 +205,7 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
 // "pet":{"do":"apfel","show":0|1,"szene":0-4,"ton":0|1,"erinnern":0|1,"neu":true},
 // "say":"up to 200 bytes, spoken by the server's voice","boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
-// 2 only on USB power),"shake":0|1,"shake_test":true,
+// 2 only on USB power),"shake":0|1,"shake_test":true,"offline_test":1 (once, at the next start),
 //"alarms":[...],"finger":{"enroll":3}|{"cancel":true}|{"delete":3}|{"clear":true},"reboot":true}.
 // 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
 // running, invalid slot) is answered with 409 and nothing else is changed.
@@ -297,6 +297,8 @@ Applied Apply(const std::string& body) {
     item = cJSON_GetObjectItem(root, "shake");
     const int shake = cJSON_IsNumber(item) ? (item->valueint != 0 ? 1 : 0) : -1;
     const bool shake_test = cJSON_IsTrue(cJSON_GetObjectItem(root, "shake_test"));
+    item = cJSON_GetObjectItem(root, "offline_test");
+    const bool offline_test = cJSON_IsNumber(item) && item->valueint == 1;
     item = cJSON_GetObjectItem(root, "boot_mode");
     const int boot_mode = cJSON_IsNumber(item) ? std::clamp(item->valueint, 0, 2) : -1;
     item = cJSON_GetObjectItem(root, "wake_mode");
@@ -362,7 +364,7 @@ Applied Apply(const std::string& body) {
     cJSON_Delete(alarms);
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  shake, shake_test, boot_mode, wake_mode, wake, assets_url, has_pet, pet, say]() {
+                  shake, shake_test, offline_test, boot_mode, wake_mode, wake, assets_url, has_pet, pet, say]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -392,6 +394,10 @@ Applied Apply(const std::string& body) {
         }
         if ((shake >= 0 || shake_test) && shake_) {
             shake_(shake, shake_test);
+        }
+        if (offline_test) {
+            Settings settings("display", true);  // The next start acts as if there were no network
+            settings.SetInt("offline_test", 1);
         }
         if (boot_mode >= 0 && boot_mode_) {
             boot_mode_(boot_mode);

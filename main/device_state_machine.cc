@@ -46,12 +46,15 @@ bool DeviceStateMachine::IsValidTransition(DeviceState from, DeviceState to) con
 
         case kDeviceStateStarting:
             // Can go to wifi configuring or activating
+            // Idle: no known network is there, the device is used without one
             return to == kDeviceStateWifiConfiguring ||
-                   to == kDeviceStateActivating;
+                   to == kDeviceStateActivating ||
+                   to == kDeviceStateIdle;
 
         case kDeviceStateWifiConfiguring:
             // Can go to activating (after wifi connected) or audio testing
             return to == kDeviceStateActivating ||
+                   to == kDeviceStateIdle ||
                    to == kDeviceStateAudioTesting;
 
         case kDeviceStateAudioTesting:

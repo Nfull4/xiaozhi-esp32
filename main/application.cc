@@ -131,7 +131,9 @@ void Application::Initialize() {
 
         switch (event) {
             case NetworkEvent::Scanning:
-                display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
+                if (!offline_) {
+                    display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
+                }
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
@@ -319,7 +321,9 @@ void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+    const bool was_offline = offline_.exchange(false);
+    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+        (state == kDeviceStateIdle && was_offline && !protocol_)) {
         // Network is ready, start activation
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
@@ -340,6 +344,23 @@ void Application::HandleNetworkConnectedEvent() {
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
     display->UpdateStatusBar(true);
+}
+
+bool Application::StartOffline() {
+    const auto state = GetDeviceState();
+    // Without the assets there is no figure to show
+    if ((state != kDeviceStateStarting && state != kDeviceStateWifiConfiguring) ||
+        !assets_version_checked_ || protocol_) {
+        return false;
+    }
+    ESP_LOGI(TAG, "No network, starting without one");
+    offline_ = true;
+    if (!SetDeviceState(kDeviceStateIdle)) {
+        offline_ = false;
+        return false;
+    }
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    return true;
 }
 
 void Application::HandleNetworkDisconnectedEvent() {

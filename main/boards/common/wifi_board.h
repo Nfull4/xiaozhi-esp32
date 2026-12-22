@@ -31,6 +31,15 @@ protected:
      */
     void StartWifiConfigMode();
 
+    /** How long to look for a known network at the start */
+    virtual int ConnectTimeoutSeconds() const { return 60; }
+
+    /** No known network. True: the board goes on by itself, false: enter the config mode */
+    virtual bool OnConnectTimeout() { return false; }
+
+    /** For tests: true acts as if no network were there */
+    virtual bool PretendNoNetwork() { return false; }
+
     /**
      * WiFi connection timeout callback
      */
