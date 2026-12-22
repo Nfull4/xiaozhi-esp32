@@ -31,6 +31,13 @@ the screen and the BOOT button still start a conversation. Status: `"wake":{"tex
 without sound, and on again before a conversation or notification). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
 switches the motion sensor off. Host test: `g++ -std=c++17 -I. tests/boo_wake_mode_test.cc -o /tmp/w && /tmp/w`.
 
+## Things to wear and use mode (2.19)
+
+Feeding, washing and playing can bring one of 22 things (`boo_pet_items.h`, drawings with 256 colours in
+`boo_pet_gear.cc`, positions per figure in `boo_pet_gear.h`). Finding one again raises its level up to 3,
+every pet level brings a present. `{"pet":{"ziehe":n}}` puts a thing on or off. `use_mode` in `/boo/set`:
+0 both, 1 assistant only (the pet rests), 2 pet only (no conversations, no wake word).
+
 ## Without a network (2.18)
 
 If no known network answers within 15 s, the device becomes idle anyway and opens the pet mode. It

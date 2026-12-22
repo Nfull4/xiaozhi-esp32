@@ -3,6 +3,7 @@
 #include "application.h"
 #include "audio_codec.h"
 #include "boo_alarm.h"
+#include "boo_pet_items.h"
 #include "boo_remarks.h"
 #include "boo_finger.h"
 #include "boo_wake_mode.h"
@@ -40,6 +41,7 @@ std::function<std::string()> extra_status_;
 std::function<void(int, int, bool)> orientation_;
 std::function<void(int, bool)> shake_;
 std::function<void(int)> boot_mode_;
+std::function<void(int)> use_mode_;
 std::function<void(const BooRemote::PetCommand&)> pet_;
 std::function<void(int)> wake_mode_;
 
@@ -206,6 +208,7 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 // "pet":{"do":"apfel","show":0|1,"szene":0-4,"ton":0|1,"erinnern":0|1,"neu":true},
 // "say":"up to 200 bytes, spoken by the server's voice","boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
 // 2 only on USB power),"shake":0|1,"shake_test":true,"offline_test":1 (once, at the next start),
+// "use_mode":0 both|1 assistant only|2 pet only,
 //"alarms":[...],"finger":{"enroll":3}|{"cancel":true}|{"delete":3}|{"clear":true},"reboot":true}.
 // 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
 // running, invalid slot) is answered with 409 and nothing else is changed.
@@ -321,8 +324,11 @@ Applied Apply(const std::string& body) {
         pet.scene = number("szene", 4);
         pet.sound = number("ton", 1);
         pet.remind = number("erinnern", 1);
+        pet.wear = number("ziehe", BooPetItems::kCount - 1);
         pet.restart = cJSON_IsTrue(cJSON_GetObjectItem(item, "neu"));
     }
+    item = cJSON_GetObjectItem(root, "use_mode");
+    const int use_mode = cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= kPetOnly ? item->valueint : -1;
     item = cJSON_GetObjectItem(root, "say");
     const std::string say = cJSON_IsString(item) && strlen(item->valuestring) <= 200 ? item->valuestring : "";
     std::string wake;
@@ -364,7 +370,7 @@ Applied Apply(const std::string& body) {
     cJSON_Delete(alarms);
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  shake, shake_test, offline_test, boot_mode, wake_mode, wake, assets_url, has_pet, pet, say]() {
+                  shake, shake_test, offline_test, boot_mode, wake_mode, wake, assets_url, has_pet, pet, use_mode, say]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -404,6 +410,9 @@ Applied Apply(const std::string& body) {
         }
         if (wake_mode >= 0 && wake_mode_) {
             wake_mode_(wake_mode);
+        }
+        if (use_mode >= 0 && use_mode_) {
+            use_mode_(use_mode);
         }
         if (has_pet && pet_) {
             pet_(pet);
@@ -498,6 +507,7 @@ void BooRemote::Start(std::function<void()> wake_up,
     orientation_ = std::move(orientation);
     shake_ = std::move(shake);
     boot_mode_ = std::move(boot_mode);
+    use_mode_ = std::move(use_mode);
     wake_mode_ = std::move(wake_mode);
     pet_ = std::move(pet);
     if (!started) {

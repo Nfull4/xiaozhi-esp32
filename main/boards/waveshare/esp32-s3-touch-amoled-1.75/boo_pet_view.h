@@ -9,6 +9,7 @@
 #include <string>
 
 #include "boo_pet.h"
+#include "boo_pet_gear.h"
 #include "boo_pet_icons.h"
 
 // The pet mode's screen: the normal figure with its needs on the round edge, seven buttons along
@@ -151,6 +152,10 @@ public:
             Toast(text, 2600);
         }
         after_text_ = r.text;
+        if (r.found >= 0) {
+            find_ = r.found;
+            find_text_ = r.found_text;
+        }
         level_up_ = level_up_ || r.level_up;
         switch (r.act) {
             case BooPet::Act::kRefuse:
@@ -200,13 +205,20 @@ public:
         touch_x_ = 233;
         touch_y_ = 170;
         Refresh();
-        LevelUp();
+        Surprise();
     }
 
     // Short text in the pet's own words or a notification that would be hidden otherwise
     void Say(const char* text, int ms) {
         if (visible()) {
             Toast(text, ms);
+        }
+    }
+
+    // Something was put on or taken off
+    void GearChanged() {
+        if (visible()) {
+            BuildGear();
         }
     }
 
@@ -282,9 +294,9 @@ public:
 
 private:
     enum class Scene {
-        kNone, kEating, kToilet, kWashing, kMedicine, kStars, kTraining, kRps
+        kNone, kEating, kToilet, kWashing, kMedicine, kStars, kTraining, kRps, kFind
     };
-    enum class Menu { kMain, kFood, kGames, kRps };
+    enum class Menu { kMain, kFood, kGames, kRps, kBag };
 
     static constexpr int kButtons = 7;
     static constexpr int kMeters = 6;
@@ -425,6 +437,11 @@ private:
         bubble_icon_ = Icon(bubble_, BooPetIcons::kHerz, 188);
         lv_obj_center(bubble_icon_);
 
+        lv_obj_add_event_cb(box_, [](lv_event_t* e) {
+            lv_event_set_ext_draw_size(e, static_cast<BooPetView*>(lv_event_get_user_data(e))->overhang_);
+        }, LV_EVENT_REFR_EXT_DRAW_SIZE, this);
+        found_ = lv_image_create(root_);
+        Hide(found_, true);
         prop_ = Icon(root_, BooPetIcons::kApfel, 256);
         Hide(prop_, true);
         for (auto& p : particles_) {
@@ -477,6 +494,8 @@ private:
         level_up_ = false;
         t_ = 0;
         ClearParticles();
+        find_ = -1;  // It is in the bag already
+        BuildGear();
         Finish();
         BuildScenery();
         Refresh();
@@ -492,6 +511,7 @@ private:
             scene_ = Scene::kNone;  // Broken off, does not count
         }
         ClearParticles();
+        ClearGear();
         Hide(root_, true);
         Hide(back_, true);
         Hide(toast_, true);
@@ -570,22 +590,25 @@ private:
     void OpenMenu(Menu menu) {
         menu_ = menu;
         idle_ms_ = 0;
-        static constexpr int kMain[] = {BooPetIcons::kEssen, BooPetIcons::kBall, BooPetIcons::kHantel,
+        static constexpr int kMain[] = {BooPetIcons::kEssen, BooPetIcons::kBall, BooPetIcons::kRucksack,
                                         BooPetIcons::kKlo,   BooPetIcons::kSeife, BooPetIcons::kMond,
                                         BooPetIcons::kPille};
         static constexpr int kFood[] = {BooPetIcons::kZurueck, BooPetIcons::kApfel, BooPetIcons::kNudeln,
                                         BooPetIcons::kKuchen, BooPetIcons::kKarotte};
-        static constexpr int kGames[] = {BooPetIcons::kZurueck, BooPetIcons::kStern, BooPetIcons::kSchere};
+        static constexpr int kGames[] = {BooPetIcons::kZurueck, BooPetIcons::kStern, BooPetIcons::kSchere, BooPetIcons::kHantel};
         static constexpr int kRps[] = {BooPetIcons::kZurueck, BooPetIcons::kStein, BooPetIcons::kSchere,
                                        BooPetIcons::kPapier};
+        static constexpr int kBag[] = {BooPetIcons::kZurueck, BooPetIcons::kFragezeichen, BooPetIcons::kFragezeichen,
+                                       BooPetIcons::kFragezeichen, BooPetIcons::kFragezeichen, BooPetIcons::kFragezeichen};
         const int* icons = menu == Menu::kMain ? kMain : menu == Menu::kFood ? kFood
-                           : menu == Menu::kGames ? kGames : kRps;
-        button_count_ = menu == Menu::kMain ? 7 : menu == Menu::kFood ? 5 : menu == Menu::kGames ? 3 : 4;
+                           : menu == Menu::kGames ? kGames : menu == Menu::kBag ? kBag : kRps;
+        button_count_ = menu == Menu::kMain ? 7 : menu == Menu::kFood ? 5 : menu == Menu::kBag ? 6 : 4;
         const bool large = menu != Menu::kMain;
         for (int i = 0; i < kButtons; i++) {
             const bool used = i < button_count_ && scene_ == Scene::kNone;
             Hide(button_[i], !used);
             if (i >= button_count_) {
+                SetIcon(button_icon_[i], BooPetIcons::kStern);  // Lets go of a thing's picture
                 continue;
             }
             const int size = large ? 70 : 58;
@@ -596,13 +619,27 @@ private:
             lv_obj_set_pos(button_[i], button_x_[i] - size / 2, button_y_[i] - size / 2);
             SetIcon(button_icon_[i], icons[i]);
             lv_image_set_scale(button_icon_[i], large ? 190 : 150);
+            lv_obj_set_style_opa(button_icon_[i], LV_OPA_COVER, 0);
             if (large) {
                 lv_obj_set_style_border_color(button_[i], lv_color_hex(0x4FB4DC), 0);
                 lv_obj_set_style_border_width(button_[i], 2, 0);
             }
         }
+        for (auto& thumb : thumbs_) thumb.Free();
         if (menu == Menu::kMain) {
             Refresh();
+        } else if (menu == Menu::kBag) {
+            for (int slot = 0; slot < BooPetItems::kSlots; slot++) {
+                const int worn = pet_.state().worn[slot];
+                const int item = worn >= 0 ? worn : pet_.FirstOwned(slot);
+                lv_obj_t* icon = button_icon_[slot + 1];
+                if (item >= 0 && thumbs_[slot].Render(item, 54, 54, 0)) {
+                    lv_image_set_src(icon, thumbs_[slot].dsc());
+                    lv_image_set_scale(icon, 256);
+                }
+                lv_obj_set_style_opa(icon, worn >= 0 ? 255 : 90, 0);
+                lv_obj_set_style_border_color(button_[slot + 1], lv_color_hex(worn >= 0 ? 0xE8B45A : 0x3A4858), 0);
+            }
         }
     }
 
@@ -633,12 +670,36 @@ private:
                 OpenMenu(Menu::kMain);
                 return StartStars();
             }
+            if (i == 3) {
+                OpenMenu(Menu::kMain);
+                return StartTraining();
+            }
             Toast("Stein, Schere oder Papier?", 6000);
             return OpenMenu(Menu::kRps);
         }
         if (menu_ == Menu::kRps) {
             if (i == 0) return OpenMenu(Menu::kMain);
             return PlayRps(i - 1);
+        }
+        if (menu_ == Menu::kBag) {
+            if (i == 0) return OpenMenu(Menu::kMain);
+            const int slot = i - 1;
+            if (pet_.FirstOwned(slot) < 0) {
+                return Toast("Hier fehlt noch etwas. Füttern und Waschen bringt Funde!", 3200);
+            }
+            pet_.NextWorn(slot);
+            const int item = pet_.state().worn[slot];
+            char text[64];
+            if (item >= 0) {
+                snprintf(text, sizeof(text), "%s, Stufe %d", BooPetItems::kItems[item].name, pet_.state().items[item]);
+            } else {
+                snprintf(text, sizeof(text), "%s: nichts", BooPetItems::kSlotNames[slot]);
+            }
+            Toast(text, 1800);
+            hop_ms_ = 260;
+            BuildGear();
+            if (cb_.changed) cb_.changed();
+            return OpenMenu(Menu::kBag);
         }
         switch (i) {
             case 0:
@@ -650,7 +711,7 @@ private:
                 const auto r = pet_.MayPlay();
                 return r.ok() ? OpenMenu(Menu::kGames) : Do(r);
             }
-            case 2: return StartTraining();
+            case 2: return OpenMenu(Menu::kBag);
             case 3: return Do(pet_.Toilet());
             case 4: return Do(pet_.Wash());
             case 5: return Do(pet_.ToggleSleep());
@@ -701,6 +762,8 @@ private:
             Hide(meter_icon_[i], false);
         }
         lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
+        Hide(found_, true);
+        found_picture_.Free();
         OpenMenu(Menu::kMain);
     }
 
@@ -759,6 +822,41 @@ private:
                     lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
                     Burst(BooPetIcons::kStern, 4);
                     Ending(Sound::kHappy);
+                }
+                break;
+            }
+            case Scene::kFind: {
+                // A present falls down, shakes and opens
+                if (t < 1300) {
+                    Hide(prop_, false);
+                    lv_image_set_scale(prop_, 400);
+                    const double fall = std::min(1.0, t / 450.0);
+                    Place(prop_, 233, 60 + 170 * fall * fall);
+                    lv_image_set_rotation(prop_, t < 550 ? 0 : static_cast<int>(90 * std::sin(t / 45.0)));
+                    break;
+                }
+                if (scene_step_ == 0) {
+                    scene_step_ = 1;
+                    Hide(prop_, true);
+                    if (found_picture_.Render(find_, 150, 150, 0)) {
+                        lv_image_set_src(found_, found_picture_.dsc());
+                        Hide(found_, false);
+                    }
+                    Burst(BooPetIcons::kStern, 9);
+                    Toast(find_text_.c_str(), 3200);
+                    Play(Sound::kLevel);
+                }
+                if (!lv_obj_has_flag(found_, LV_OBJ_FLAG_HIDDEN)) {
+                    lv_obj_set_pos(found_, 233 - found_picture_.dsc()->header.w / 2,
+                                   static_cast<int>(200 - 14 * std::fabs(std::sin((t - 1300) / 260.0))) -
+                                       found_picture_.dsc()->header.h / 2);
+                }
+                if (over) {
+                    find_ = -1;
+                    Finish();
+                    BuildGear();
+                    hop_ms_ = 700;
+                    LevelUp();
                 }
                 break;
             }
@@ -845,7 +943,100 @@ private:
         Finish();
         Toast(after_text_.c_str(), 2600);
         Play(sound);
-        LevelUp();
+        Surprise();
+    }
+
+    // After an action: first the thing that was found, then the new level
+    void Surprise() {
+        if (scene_ != Scene::kNone) {
+            return;
+        }
+        if (find_ < 0) {
+            LevelUp();
+            return;
+        }
+        Start(Scene::kFind, 4300);
+        SetIcon(prop_, BooPetIcons::kGeschenk);
+    }
+
+    // ------------------------------------------------------------------ what it wears
+    void ClearGear() {
+        for (int i = 0; i < BooPetItems::kSlots; i++) {
+            if (gear_[i] != nullptr) {
+                lv_obj_delete(gear_[i]);
+                gear_[i] = nullptr;
+            }
+            gear_picture_[i].Free();
+        }
+        if (overhang_ > 0) {
+            overhang_ = 0;
+            lv_obj_refresh_ext_draw_size(box_);
+        }
+    }
+
+    void BuildGear() {
+        ClearGear();
+        const int width = lv_image_get_src_width(image_), height = lv_image_get_src_height(image_);
+        const auto& body = BooPetGear::BodyFor(width);
+        // The figure may be shown smaller than it is
+        const float scale = lv_image_get_scale(image_) / 256.0f * (width > 0 ? static_cast<float>(width) / body.width : 1);
+        for (int slot = 0; slot < BooPetItems::kSlots; slot++) {
+            const int item = pet_.state().worn[slot];
+            if (item < 0) {
+                continue;
+            }
+            const bool pal = slot == BooPetItems::kPal;
+            const auto fit = BooPetGear::FitOn(body, item);
+            auto& picture = gear_picture_[slot];
+            if (!picture.Render(item, fit.w * (pal ? 1 : scale), fit.h * (pal ? 1 : scale), fit.tilt)) {
+                continue;
+            }
+            lv_obj_t* o = gear_[slot] = lv_image_create(pal ? root_ : box_);
+            lv_image_set_src(o, picture.dsc());
+            const int w = picture.dsc()->header.w, h = picture.dsc()->header.h;
+            if (pal) {
+                lv_obj_move_to_index(o, 0);
+                pal_x_ = 378 - w / 2;
+                pal_y_ = 240 - h / 2;
+                lv_obj_set_pos(o, pal_x_, pal_y_);
+                continue;
+            }
+            // Middle of the thing seen from the middle of the figure
+            const float mx = (fit.x - body.width / 2.0f) * scale + picture.dx();
+            const float my = (fit.y - (height > 0 ? body.height : 0) / 2.0f) * scale + picture.dy();
+            lv_obj_add_flag(o, LV_OBJ_FLAG_FLOATING);  // Must not move the figure
+            lv_obj_align(o, LV_ALIGN_CENTER, static_cast<int>(std::lround(mx)), static_cast<int>(std::lround(my)));
+            lv_image_set_pivot(o, static_cast<int>(std::lround(w / 2.0f - mx)), static_cast<int>(std::lround(h / 2.0f - my)));
+        }
+        lv_obj_move_to_index(tint_, -1);  // Colours the things too
+        // A hat reaches over the edge of the figure's box, which would cut it off
+        overhang_ = 0;
+        lv_obj_update_layout(box_);
+        lv_area_t in, out;
+        lv_obj_get_coords(box_, &in);
+        for (int i = 0; i < BooPetItems::kPal; i++) {
+            if (gear_[i] == nullptr) continue;
+            lv_obj_get_coords(gear_[i], &out);
+            overhang_ = std::max<int>({overhang_, in.x1 - out.x1, in.y1 - out.y1, out.x2 - in.x2, out.y2 - in.y2});
+        }
+        lv_obj_refresh_ext_draw_size(box_);
+        gear_turn_ = 0;
+    }
+
+    void StepGear(int turn) {
+        if (turn != gear_turn_) {
+            gear_turn_ = turn;
+            for (int i = 0; i < BooPetItems::kPal; i++) {
+                if (gear_[i] != nullptr) lv_image_set_rotation(gear_[i], turn);
+            }
+        }
+        if (lv_obj_t* pal = gear_[BooPetItems::kPal]) {
+            const double t = t_ / 1000.0;
+            const bool sits = pet_.state().worn[BooPetItems::kPal] == 19;  // The cat does not fly
+            lv_obj_set_pos(pal, pal_x_ + (sits ? 0 : static_cast<int>(std::lround(7 * std::sin(0.9 * t)))),
+                           pal_y_ + (sits ? 24 - static_cast<int>(std::lround(3 * std::fabs(std::sin(1.6 * t))))
+                                          : static_cast<int>(std::lround(8 * std::sin(1.7 * t)))));
+        }
     }
 
     void LevelUp() {
@@ -952,6 +1143,7 @@ private:
         lv_obj_set_style_translate_x(box_, static_cast<int>(std::lround(x)), 0);
         lv_obj_set_style_translate_y(box_, kFigureY + static_cast<int>(std::lround(y)), 0);
         lv_image_set_rotation(image_, base_rotation_ + static_cast<int>(turn * 10));
+        StepGear(base_rotation_ + static_cast<int>(turn * 10));
         // Tint
         int tint = 0;
         if (scene_ == Scene::kNone || scene_ == Scene::kMedicine) {
@@ -1189,7 +1381,11 @@ private:
     int toast_ms_ = 0, hop_ms_ = 0, shake_head_ms_ = 0, mood_ms_ = 0;
     uint32_t t_ = 0, refresh_ms_ = 0, idle_ms_ = 0, seed_ = 4711;
     int base_rotation_ = 0, shown_tint_ = -1, touch_x_ = 233, touch_y_ = 170;
-    std::string after_text_;
+    std::string after_text_, find_text_;
+    int find_ = -1;  // Waits to be shown
+    lv_obj_t *found_ = nullptr, *gear_[BooPetItems::kSlots] = {};
+    BooPetGear::Picture gear_picture_[BooPetItems::kSlots], thumbs_[BooPetItems::kSlots], found_picture_;
+    int overhang_ = 0, gear_turn_ = 0, pal_x_ = 0, pal_y_ = 0;
 };
 
 #endif  // BOO_PET_VIEW_H

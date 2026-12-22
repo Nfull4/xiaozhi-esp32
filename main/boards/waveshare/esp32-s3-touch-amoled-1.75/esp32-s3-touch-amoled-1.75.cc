@@ -184,6 +184,7 @@ private:
     int64_t pet_advanced_us_ = -60 * 1000000LL;
     int pet_slowest_ms_ = 0;  // Longest time between two pictures, for the status
     int pet_steps_ = 0;
+    int use_mode_ = BooRemote::kBoth;
     int64_t pet_base_ = 0;  // Replaces the clock as long as nobody told the time
     float pet_average_ms_ = 0;
 
@@ -416,9 +417,28 @@ public:
         return pet_view_ != nullptr && pet_view_->visible();
     }
 
+    // Main task. Assistant only: no pet, and it does not get hungry meanwhile. Pet only: it
+    // is always there.
+    void SetUseMode(int mode) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ == nullptr) {
+            return;
+        }
+        AdvancePet();  // With the rules that applied so far
+        use_mode_ = mode;
+        pet_dirty_ = true;
+        ShowPet(mode == BooRemote::kPetOnly);
+    }
+
     void ShowPet(bool on) {
         DisplayLockGuard lock(this);
         if (pet_view_ == nullptr) {
+            return;
+        }
+        if (on ? use_mode_ == BooRemote::kAssistantOnly : use_mode_ == BooRemote::kPetOnly) {
+            if (!on) {
+                pet_view_->Say("Im Moment spiele ich nur. Ändern kannst du das in der App.", 3200);
+            }
             return;
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
@@ -514,16 +534,25 @@ public:
             return "";
         }
         pet_text_ = r.text;
+        if (r.found >= 0) {
+            pet_text_ += " " + r.found_text;
+        }
         pet_view_->Do(r, food);
         pet_dirty_ = true;
         return pet_text_;
     }
 
-    void ChangePet(int scene, int sound, int remind, bool restart) {
+    void ChangePet(int scene, int sound, int remind, bool restart, int wear) {
         DisplayLockGuard lock(this);
+        if (wear >= 0 && pet_.ToggleWear(wear) && pet_view_ != nullptr) {
+            pet_view_->GearChanged();
+        }
         if (restart) {
             pet_.Restart(PetNow());
             pet_text_ = "Hallo, da bin ich!";
+            if (pet_view_ != nullptr) {
+                pet_view_->GearChanged();
+            }
         }
         if (scene >= 0) {
             pet_.SetScene(scene);
@@ -662,6 +691,8 @@ private:
             }
             pet_remind_ = settings.GetInt("remind", 1) != 0;
         }
+        pet_.Seed(esp_random());
+        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
         BooPetView::Callbacks callbacks;
         callbacks.sound = [](BooPetView::Sound sound) {
             const std::string_view* sounds[] = {&Lang::Sounds::OGG_PET_TAP, &Lang::Sounds::OGG_PET_HAPPY,
@@ -683,6 +714,10 @@ private:
         };
         pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
         pet_view_->Create(lv_screen_active(), emoji_box_, emoji_image_);
+        if (use_mode_ == BooRemote::kPetOnly) {
+            pet_view_->SetActive(true);
+            pet_view_->Suspend(true);  // Comes as soon as the start is over
+        }
         pet_timer_ = lv_timer_create(
             [](lv_timer_t* timer) {
                 static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->PetTick();
@@ -728,7 +763,7 @@ private:
 
     void AdvancePet() {
         pet_advanced_us_ = esp_timer_get_time();
-        pet_.Advance(PetNow());
+        use_mode_ == BooRemote::kAssistantOnly ? pet_.Pause(PetNow()) : pet_.Advance(PetNow());
     }
 
     // LVGL task, the lock is held
@@ -761,7 +796,7 @@ private:
             pet_view_->Suspend(!free);
             ArrangePet();
         }
-        pet_view_->ShowBadge(idle && pet_remind_);
+        pet_view_->ShowBadge(idle && pet_remind_ && use_mode_ != BooRemote::kAssistantOnly);
         if (!pet_view_->visible()) {
             pet_step_us_ = 0;
             return;
@@ -915,6 +950,7 @@ private:
     int last_discharging_ = -1;  // -1: noch nicht gelesen
     esp_timer_handle_t offline_timer_ = nullptr;
     int offline_checks_ = 0;
+    std::atomic<int> use_mode_{BooRemote::kBoth};
     esp_timer_handle_t network_timer_ = nullptr;
     bool offline_test_ = false;
     bool searching_ = false;
@@ -1132,6 +1168,9 @@ private:
         auto& app = Application::GetInstance();
         if (boot_mode_ == kBootTalk) {
             SetScreen(true);
+            if (use_mode_ == BooRemote::kPetOnly) {
+                return;
+            }
             if (app.IsOffline()) {
                 AskForNetwork();
                 return;
@@ -1211,9 +1250,9 @@ private:
         search_change_ = 2;
         searching_ = true;
         UpdateWakeWord();  // Nobody could answer
-        if (!screen_off_ && !display_->PetVisible()) {
+        if (!screen_off_ && !display_->PetVisible() && use_mode_ != BooRemote::kAssistantOnly) {
             display_->ShowPet(true);
-            pet_opened_ = true;
+            pet_opened_ = use_mode_ == BooRemote::kBoth;
         }
         display_->PetSay("Kein Netz. Spielen wir!", 3500);
     }
@@ -1830,6 +1869,13 @@ private:
         }
         last_tap_ms_ = now_ms;
         auto& app = Application::GetInstance();
+        if (use_mode_ == BooRemote::kPetOnly) {
+            app.Schedule([this]() {  // A reminder's text was there: back to the pet
+                power_save_timer_->WakeUp();
+                display_->SetChatMessage("system", "");
+            });
+            return;
+        }
         if (app.IsOffline()) {
             app.Schedule([this]() {
                 power_save_timer_->WakeUp();
@@ -1951,7 +1997,8 @@ private:
     void UpdateWakeWord() {
         auto& app = Application::GetInstance();
         auto& audio = app.GetAudioService();
-        const bool allowed = BooWakeMode::Allowed(wake_mode_, OnUsbPower()) && !app.IsOffline();
+        const bool allowed = BooWakeMode::Allowed(wake_mode_, OnUsbPower()) && !app.IsOffline() &&
+                             use_mode_ != BooRemote::kPetOnly;
         const auto action = BooWakeMode::Decide(wake_allowed_, allowed,
                                                 app.GetDeviceState() == kDeviceStateIdle);
         wake_allowed_ = allowed;
@@ -1977,9 +2024,27 @@ private:
     }
 
     // Main task, from the phone app
+    void ChangeUseMode(int mode) {
+        use_mode_ = mode;
+        {
+            Settings settings("display", true);
+            settings.SetInt("use_mode", mode);
+        }
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if (mode == BooRemote::kPetOnly && (state == kDeviceStateListening || state == kDeviceStateSpeaking)) {
+            app.EndConversation();
+        }
+        pet_opened_ = false;
+        display_->SetUseMode(mode);
+        UpdateWakeWord();
+    }
+
+    // Main task, from the phone app
     void ChangePet(const BooRemote::PetCommand& command) {
-        if (command.scene >= 0 || command.sound >= 0 || command.remind >= 0 || command.restart) {
-            display_->ChangePet(command.scene, command.sound, command.remind, command.restart);
+        if (command.scene >= 0 || command.sound >= 0 || command.remind >= 0 || command.restart ||
+            command.wear >= 0) {
+            display_->ChangePet(command.scene, command.sound, command.remind, command.restart, command.wear);
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
         if (command.show >= 0) {
@@ -2033,6 +2098,7 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeOfflineTimer();
+        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
     }
 
     // In small steps: one long expression would need more stack than the web server has to spare
@@ -2055,6 +2121,7 @@ public:
             json += value ? "true" : "false";
         };
         number(",\"boot_mode\":", boot_mode_);
+        number(",\"use_mode\":", use_mode_);
         flag(",\"screen_off\":", screen_off_);
         flag(",\"shake\":{\"on\":", shake_enabled_);
         number(",\"count\":", shake_count_);
@@ -2105,6 +2172,7 @@ public:
                          [this](int mode) { ChangeBootMode(mode); },
                          [this](int mode) { ChangeWakeMode(mode); },
                          [this](const BooRemote::PetCommand& command) { ChangePet(command); },
+                         [this](int mode) { ChangeUseMode(mode); },
                          [this]() { return StatusJson(); });
     }
 

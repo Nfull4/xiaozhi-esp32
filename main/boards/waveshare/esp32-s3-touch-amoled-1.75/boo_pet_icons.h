@@ -42,6 +42,8 @@ enum Id {
     kRakete,
     kZzz,
     kSchnee,
+    kRucksack,
+    kGeschenk,
     kCount
 };
 extern const lv_image_dsc_t kIcons[kCount];

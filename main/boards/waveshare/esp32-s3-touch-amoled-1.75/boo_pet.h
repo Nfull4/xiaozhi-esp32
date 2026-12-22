@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <string>
 
+#include "boo_pet_items.h"
+
 // The pet mode's rules: what the figure needs, how it feels and what caring for it does.
 // Pure logic without LVGL or ESP-IDF, tested on the host. It never dies: long neglect makes it
 // ill and sad, medicine and care bring it back. Texts are German, the figure speaks itself.
@@ -27,6 +29,8 @@ public:
         Act act = Act::kNone;
         std::string text;
         bool level_up = false;
+        int found = -1;         // A thing that was found on the way
+        std::string found_text;  // "Gefunden: Laptop!"
         bool ok() const { return act != Act::kNone && act != Act::kRefuse; }
     };
 
@@ -41,6 +45,9 @@ public:
         int scene = 0;
         bool sound = true;
         int64_t born = 0, last = 0;
+        uint8_t items[BooPetItems::kCount] = {};  // 0 not found yet, up to kMaxLevel
+        int8_t worn[BooPetItems::kSlots] = {-1, -1, -1, -1, -1};
+        int unlucky = 100;  // Tries without a find, so many that the first one succeeds
     };
 
     static constexpr int kScenes = 5;
@@ -97,6 +104,13 @@ public:
         s_.last = now;
     }
 
+    // Nobody plays at the moment: time passes without hunger and boredom
+    void Pause(int64_t now) {
+        if (now >= kValidClock && s_.last > 0) {
+            s_.last = now;
+        }
+    }
+
     Mood mood() const {
         if (s_.sleeping) return Mood::kSleeping;
         if (s_.sick) return Mood::kSick;
@@ -112,6 +126,45 @@ public:
         if (s_.fun < 28) return Mood::kBored;
         return s_.food + s_.fun + s_.energy + s_.clean + s_.love >= 330 ? Mood::kHappy
                                                                         : Mood::kContent;
+    }
+
+    // Real chance, set once at the start
+    void Seed(uint32_t seed) { seed_ = seed | 1; }
+
+    bool Owns(int item) const { return item >= 0 && item < BooPetItems::kCount && s_.items[item] > 0; }
+    // Puts a thing on or takes it off again
+    bool ToggleWear(int item) {
+        if (!Owns(item)) {
+            return false;
+        }
+        int8_t& worn = s_.worn[BooPetItems::kItems[item].slot];
+        worn = worn == item ? -1 : static_cast<int8_t>(item);
+        return true;
+    }
+    // The next thing for this place, after the last one nothing
+    void NextWorn(int slot) {
+        int8_t& worn = s_.worn[slot];
+        for (int i = worn + 1; i < BooPetItems::kCount; i++) {
+            if (BooPetItems::kItems[i].slot == slot && Owns(i)) {
+                worn = static_cast<int8_t>(i);
+                return;
+            }
+        }
+        worn = -1;
+    }
+    int FirstOwned(int slot) const {
+        for (int i = 0; i < BooPetItems::kCount; i++) {
+            if (BooPetItems::kItems[i].slot == slot && Owns(i)) return i;
+        }
+        return -1;
+    }
+    // How fast a need falls with what is worn: 8 percent less per level of a thing
+    float Help(int need) const {
+        int levels = 0;
+        for (const int item : s_.worn) {
+            if (Owns(item) && BooPetItems::kItems[item].need == need) levels += s_.items[item];
+        }
+        return std::max(0.5f, 1.0f - 0.08f * levels);
     }
 
     // Something needs a hand now
@@ -195,7 +248,7 @@ public:
         } else if (s_.food < 45) {
             text = "Lecker! Noch etwas?";
         }
-        return Done(Act::kEat, text, over > 10 ? 0 : 3);
+        return Done(Act::kEat, text, over > 10 ? 0 : 3, over > 10 ? 0 : 25);
     }
 
     Result Toilet() {
@@ -205,16 +258,17 @@ public:
         s_.toilet = 0;
         s_.belly = Limit(s_.belly - 25);
         s_.fun = Limit(s_.fun + 3);
-        return Done(Act::kToilet, urgent ? "Puh, das war knapp!" : "Ah, viel besser!", 3);
+        return Done(Act::kToilet, urgent ? "Puh, das war knapp!" : "Ah, viel besser!", 3, 12);
     }
 
     Result Wash() {
         if (s_.sleeping) return Refuse("Pst, ich schlafe.");
         if (s_.clean > 92 && s_.piles == 0) return Refuse("Ich bin doch blitzblank!");
+        const int chance = s_.piles > 0 ? 55 : s_.clean < 70 ? 40 : 20;  // More dirt hides more
         s_.clean = 100;
         s_.piles = 0;
         s_.fun = Limit(s_.fun + 4);
-        return Done(Act::kWash, "Alles sauber und frisch!", 3);
+        return Done(Act::kWash, "Alles sauber und frisch!", 3, chance);
     }
 
     Result Medicine() {
@@ -287,7 +341,7 @@ public:
             snprintf(text, sizeof(text), record ? "%d Sterne, neuer Rekord!" : "%d Sterne, super!",
                      points);
         }
-        return Done(Act::kPlay, text, 3 + std::min(points, 12));
+        return Done(Act::kPlay, text, 3 + std::min(points, 12), points >= 5 ? 20 : 0);
     }
 
     Result Trained(int reps) {
@@ -304,7 +358,7 @@ public:
         char text[48];
         snprintf(text, sizeof(text), reps >= 25 ? "%d Mal! Ich bin so stark!" : "%d Mal geschafft!",
                  reps);
-        return Done(Act::kTrain, text, 3 + std::min(reps / 3, 12));
+        return Done(Act::kTrain, text, 3 + std::min(reps / 3, 12), reps >= 10 ? 20 : 0);
     }
 
     bool SetScene(int scene) {
@@ -326,12 +380,20 @@ public:
     std::string Save() const {
         char b[320];
         snprintf(b, sizeof(b),
-                 "1;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.2f;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lld;%lld",
+                 "2;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.2f;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lld;%lld",
                  s_.food, s_.fun, s_.energy, s_.clean, s_.love, s_.toilet, s_.belly, s_.misery,
                  s_.piles, s_.sick, s_.sleeping, s_.xp, s_.strength, s_.record, s_.meals, s_.games,
                  s_.trainings, s_.scene, s_.sound, static_cast<long long>(s_.born),
                  static_cast<long long>(s_.last));
-        return b;
+        // Then the things: levels, what is worn (a letter each), tries without a find
+        std::string text = b;
+        text += '|';
+        for (const int level : s_.items) text += static_cast<char>('0' + level);
+        text += '|';
+        for (const int item : s_.worn) text += item < 0 ? '-' : static_cast<char>('A' + item);
+        text += '|';
+        text += std::to_string(s_.unlucky);
+        return text;
     }
 
     bool Load(const std::string& text) {
@@ -341,12 +403,12 @@ public:
         for (int i = 0; i < kFields; i++) {
             char* end = nullptr;
             v[i] = strtod(p, &end);
-            if (end == p || !std::isfinite(v[i]) || (i + 1 < kFields ? *end != ';' : *end != 0)) {
+            if (end == p || !std::isfinite(v[i]) || (i + 1 < kFields ? *end != ';' : *end != 0 && *end != '|')) {
                 return false;
             }
-            p = end + 1;
+            p = *end == 0 ? end : end + 1;
         }
-        if (v[0] != 1) {
+        if (v[0] != 1 && v[0] != 2) {
             return false;
         }
         State s;
@@ -371,6 +433,7 @@ public:
         s.sound = v[19] != 0;
         s.born = static_cast<int64_t>(std::clamp(v[20], 0.0, 1e11));
         s.last = static_cast<int64_t>(std::clamp(v[21], 0.0, 1e11));
+        LoadItems(s, p);
         s_ = s;
         return true;
     }
@@ -391,7 +454,19 @@ public:
                  s_.sick ? "true" : "false", s_.sleeping ? "true" : "false", level(), progress(),
                  s_.xp, s_.strength, s_.record, s_.meals, s_.games, s_.trainings, age_days(now),
                  s_.scene, s_.sound ? "true" : "false");
-        return b;  // The caller adds its own members and the closing brace
+        std::string json = b;
+        json += ",\"sachen\":\"";
+        for (const int level_of : s_.items) json += static_cast<char>('0' + level_of);
+        json += "\",\"an\":[";
+        std::string names;
+        for (int i = 0; i < BooPetItems::kSlots; i++) {
+            json += (i > 0 ? "," : "") + std::to_string(s_.worn[i]);
+            if (s_.worn[i] >= 0) {
+                names += (names.empty() ? "" : ", ") + std::string(BooPetItems::kItems[s_.worn[i]].name);
+            }
+        }
+        json += "],\"traegt\":\"" + names + "\"";
+        return json;  // The caller adds its own members and the closing brace
     }
 
 private:
@@ -409,13 +484,72 @@ private:
         return r;
     }
 
-    Result Done(Act act, const char* text, int xp) {
+    static void LoadItems(State& s, const char* p) {
+        int i = 0;
+        for (; *p != 0 && *p != '|'; p++, i++) {
+            if (i < BooPetItems::kCount && *p >= '0' && *p <= '0' + BooPetItems::kMaxLevel) {
+                s.items[i] = static_cast<uint8_t>(*p - '0');
+            }
+        }
+        if (*p == 0) return;
+        i = 0;
+        for (++p; *p != 0 && *p != '|'; p++, i++) {
+            const int item = *p - 'A';
+            if (i < BooPetItems::kSlots && item >= 0 && item < BooPetItems::kCount && s.items[item] > 0 &&
+                BooPetItems::kItems[item].slot == i) {
+                s.worn[i] = static_cast<int8_t>(item);
+            }
+        }
+        if (*p == '|') s.unlucky = std::clamp(std::atoi(p + 1), 0, 100);
+    }
+
+    int Random(int count) {
+        seed_ = seed_ * 1664525u + 1013904223u;
+        return static_cast<int>((seed_ >> 12) % static_cast<uint32_t>(count));
+    }
+
+    // chance in percent. After four tries without luck the fifth one always succeeds.
+    void Find(Result& r, int chance) {
+        if (chance <= 0) {
+            return;
+        }
+        if (s_.unlucky < 4 && Random(100) >= chance) {
+            ++s_.unlucky;
+            return;
+        }
+        // New things more often than better ones
+        int sum = 0;
+        const auto weight = [this](int i) {
+            if (BooPetItems::kItems[i].level > level() || s_.items[i] >= BooPetItems::kMaxLevel) return 0;
+            return s_.items[i] == 0 ? 5 : 2;
+        };
+        for (int i = 0; i < BooPetItems::kCount; i++) sum += weight(i);
+        if (sum == 0) {
+            return;  // Has everything there is at this level
+        }
+        int pick = Random(sum), item = 0;
+        while ((pick -= weight(item)) >= 0) ++item;
+        s_.unlucky = 0;
+        ++s_.items[item];
+        r.found = item;
+        r.found_text = s_.items[item] == 1
+                           ? std::string("Gefunden: ") + BooPetItems::kItems[item].name + "!"
+                           : std::string(BooPetItems::kItems[item].name) + " ist jetzt Stufe " +
+                                 std::to_string(s_.items[item]) + "!";
+        int8_t& worn = s_.worn[BooPetItems::kItems[item].slot];
+        if (worn < 0) {
+            worn = static_cast<int8_t>(item);
+        }
+    }
+
+    Result Done(Act act, const char* text, int xp, int chance = 0) {
         const int before = level();
         s_.xp += xp;
         Result r;
         r.act = act;
         r.text = text;
         r.level_up = level() > before;
+        Find(r, r.level_up ? 100 : chance);  // A present for every level
         return r;
     }
 
@@ -435,12 +569,12 @@ private:
         const float pace = (s_.sleeping ? 0.35f : 1.0f) * (away ? 0.6f : 1.0f) * hours;
         // Being away leaves it needy, but not desperate
         const float floor = away ? 12 : 0;
-        Fall(s_.food, 7 * pace, floor);
-        Fall(s_.fun, 7 * pace, floor);
-        Fall(s_.love, 6 * pace, floor);
-        Fall(s_.clean, (3 + 8 * s_.piles) * pace, floor);
+        Fall(s_.food, 7 * pace * Help(BooPetItems::kFood), floor);
+        Fall(s_.fun, 7 * pace * Help(BooPetItems::kFun), floor);
+        Fall(s_.love, 6 * pace * Help(BooPetItems::kLove), floor);
+        Fall(s_.clean, (3 + 8 * s_.piles) * pace * Help(BooPetItems::kClean), floor);
         if (!s_.sleeping) {
-            Fall(s_.energy, 5 * pace, 0);
+            Fall(s_.energy, 5 * pace * Help(BooPetItems::kEnergy), 0);
         }
         s_.belly = Limit(s_.belly - 14 * hours);
         s_.toilet = Limit(s_.toilet + 9 * pace);
@@ -465,6 +599,7 @@ private:
     }
 
     State s_;
+    uint32_t seed_ = 20261222;
 };
 
 #endif  // BOO_PET_H

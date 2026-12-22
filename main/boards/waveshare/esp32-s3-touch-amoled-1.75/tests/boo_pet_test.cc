@@ -13,7 +13,49 @@ static void Run(BooPet& p, int64_t& t, double hours) {
     for (int i = 0; i < hours * 60; i++) p.Advance(t += 60);
 }
 
+// Finding, wearing, better things, and the old format
+void Things() {
+    const int64_t t0 = 1797940800;
+    BooPet old;
+    assert(old.Load("1;50;50;80;80;60;60;0;0;0;0;0;70;0;0;0;0;0;1;1;1797940800;1797940800"));
+    assert(old.FirstOwned(0) == -1 && old.state().xp == 70);
+    BooPet p;
+    p.Advance(t0);
+    const auto first = p.Feed(BooPet::Food::kCarrot);
+    assert(first.found >= 0 && !first.found_text.empty());  // The very first try succeeds
+    assert(BooPetItems::kItems[first.found].level == 1);
+    assert(p.state().worn[BooPetItems::kItems[first.found].slot] == first.found);
+    BooPet q;
+    assert(q.Load(p.Save()) && q.Save() == p.Save());
+    assert(!q.ToggleWear(-1) && !q.ToggleWear(99));
+    assert(q.ToggleWear(first.found) && q.state().worn[BooPetItems::kItems[first.found].slot] == -1);
+    // Damaged things are ignored, the rest stays
+    assert(q.Load("2;50;50;80;80;60;60;0;0;0;0;0;70;0;0;0;0;0;1;1;1797940800;1797940800|9x3|ZZZZZ|999999"));
+    assert(q.state().items[0] == 0 && q.state().items[2] == 3 && q.state().worn[0] == -1 && q.state().unlucky == 100);
+    // Never longer than five tries, in the end everything is there
+    int since = 0, longest = 0, finds = 0;
+    int64_t t = t0;
+    for (int i = 0; i < 4000; i++) {
+        p.Advance(t += 3 * 3600);
+        if (p.state().sleeping) p.ToggleSleep();
+        p.Medicine();
+        const auto r = i % 2 ? p.Wash() : p.Trained(30);
+        if (!r.ok()) continue;
+        ++since;
+        if (r.found >= 0) ++finds, longest = std::max(longest, since), since = 0;
+        if (i == 1500) {
+            for (int n = 0; n < BooPetItems::kCount; n++) assert(p.state().items[n] == BooPetItems::kMaxLevel);
+        }
+    }
+    assert(finds > 40 && longest <= 5);  // Some came as a present for a new level
+    for (int n : p.state().worn) assert(n >= 0);
+    assert(p.Help(BooPetItems::kFun) < 1 && p.Help(BooPetItems::kFun) >= 0.5f);
+    assert(p.Load(p.Save()) && p.Json(t).size() < 700);
+    p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0);
+}
+
 int main() {
+    Things();
     {   // No clock yet: nothing happens
         BooPet p; p.Advance(5); assert(p.state().last == 0 && p.state().food == 80);
     }
@@ -80,7 +122,7 @@ int main() {
     {   // Save and load give the same state, broken text is refused
         BooPet p; int64_t t = kNoon; p.Advance(t); Run(p, t, 7); p.Feed(F::kCake); p.Trained(12);
         BooPet q; assert(q.Load(p.Save()) && q.Save() == p.Save() && q.state().xp == p.state().xp && q.state().born == kNoon);
-        for (const char* bad : {"", "x", "1;2;3", "2;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1", "1;nan;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1"}) { BooPet r; assert(!r.Load(bad) && r.state().food == 80); }
+        for (const char* bad : {"", "x", "1;2;3", "3;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1", "1;nan;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1"}) { BooPet r; assert(!r.Load(bad) && r.state().food == 80); }
         BooPet r; assert(r.Load("1;900;-5;1;1;1;1;1;1;99;1;1;-9;1;1;1;1;1;77;1;1;1")); assert(r.state().food == 100 && r.state().fun == 0 && r.state().piles == 3 && r.state().xp == 0 && r.state().scene == 4);
         r.Restart(t); assert(r.state().xp == 0 && r.state().born == t);
     }
