@@ -4,6 +4,7 @@
 
 #include "codecs/box_audio_codec.h"
 #include "application.h"
+#include "assets/lang_config.h"
 #include "button.h"
 #include "led/single_led.h"
 #include "mcp_server.h"
@@ -22,8 +23,11 @@
 #include <esp_lcd_panel_vendor.h>
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <string_view>
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <driver/rtc_io.h>
@@ -1568,6 +1572,7 @@ private:
             return;
         }
         last_tap_ms_ = now_ms;
+        auto& app = Application::GetInstance();
         // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
         app.Schedule([this]() {
             power_save_timer_->WakeUp();
