@@ -182,6 +182,8 @@ private:
     int64_t pet_step_us_ = 0;
     int64_t pet_advanced_us_ = -60 * 1000000LL;
     int pet_slowest_ms_ = 0;  // Longest time between two pictures, for the status
+    int pet_steps_ = 0;
+    float pet_average_ms_ = 0;
 
     // Pictures come in different sizes. Fill the space below the status line, never enlarge.
     void FitRobot() {
@@ -429,6 +431,8 @@ public:
             gesture_.Stop();
         }
         pet_view_->SetActive(on);
+        pet_steps_ = 0;
+        pet_average_ms_ = 0;
         if (on && !idle) {
             pet_view_->Suspend(true);  // Comes as soon as the conversation is over
         }
@@ -531,7 +535,7 @@ public:
         std::string json = pet_.Json(time(nullptr));
         json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
                 ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
-                ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
+                ",\"takt_ms\":" + std::to_string(static_cast<int>(pet_average_ms_)) + ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
         return json;
     }
 
@@ -733,7 +737,10 @@ private:
             return;
         }
         const int ms = pet_step_us_ == 0 ? kPetFastMs : static_cast<int>((now - pet_step_us_) / 1000);
-        pet_slowest_ms_ = std::max(pet_slowest_ms_, ms);
+        if (++pet_steps_ > 30) {  // Opening takes longer, that is not the pace
+            pet_slowest_ms_ = std::max(pet_slowest_ms_, ms);
+            pet_average_ms_ = pet_average_ms_ == 0 ? ms : pet_average_ms_ + (ms - pet_average_ms_) * 0.05f;
+        }
         pet_step_us_ = now;
         pet_view_->Tick(std::clamp(ms, 1, 250));
     }
