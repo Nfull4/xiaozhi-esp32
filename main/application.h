@@ -124,6 +124,10 @@ public:
     // Without a network: become idle, but without a connection to the server. As soon as a
     // network appears, the normal start follows. Main task. False: not possible in this state.
     bool StartOffline();
+    // Ends a reminder that is being read aloud. Main task.
+    void CancelNotification() {
+        if (GetDeviceState() == kDeviceStateNotifying) StopNotification();
+    }
     void LeaveOffline() { offline_ = false; }  // For the Wi-Fi setup
     bool IsOffline() const { return offline_.load(); }
     void SendMcpMessage(const std::string& payload);

@@ -490,6 +490,9 @@ public:
         if (pet_view_ == nullptr) {
             return "";
         }
+        if (use_mode_ == BooRemote::kAssistantOnly) {
+            return pet_text_ = "Mein Tamagotchi-Modus ist gerade aus.";
+        }
         AdvancePet();
         if (show) {
             ShowPet(true);
@@ -592,7 +595,9 @@ public:
             pet_saved_us_ = esp_timer_get_time();
         }
         Settings settings("pet", true);
-        settings.SetString("state", state);
+        const size_t things = std::min(state.find('|'), state.size());
+        settings.SetString("state", state.substr(0, things));
+        settings.SetString("things", state.substr(things));
         settings.SetInt("remind", remind ? 1 : 0);
     }
 
@@ -683,7 +688,8 @@ private:
     void CreatePet() {
         {
             Settings settings("pet", false);
-            const std::string state = settings.GetString("state");
+            // The things have their own key, so that an older version still understands the rest
+            const std::string state = settings.GetString("state") + settings.GetString("things");
             if (!state.empty() && !pet_.Load(state)) {
                 ESP_LOGW(TAG, "The pet's state is damaged, starting anew");
             }
@@ -1171,6 +1177,7 @@ private:
         if (boot_mode_ == kBootTalk) {
             SetScreen(true);
             if (use_mode_ == BooRemote::kPetOnly) {
+                QuietDown();
                 return;
             }
             if (app.IsOffline()) {
@@ -1310,8 +1317,14 @@ private:
     // Pet only: everything runs on the device, the network is for the app alone. It rests
     // unless the device is charging or somebody uses the app. Main task, every 30 s.
     void RestNetwork() {
-        if (use_mode_ != BooRemote::kPetOnly ||
-            Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        if (use_mode_ != BooRemote::kPetOnly) {
+            return;
+        }
+        const auto state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateIdle) {
+            if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+                Application::GetInstance().EndConversation();  // Had just begun when the mode changed
+            }
             return;
         }
         if (OnUsbPower()) {
@@ -1940,9 +1953,9 @@ private:
         last_tap_ms_ = now_ms;
         auto& app = Application::GetInstance();
         if (use_mode_ == BooRemote::kPetOnly) {
-            app.Schedule([this]() {  // A reminder's text was there: back to the pet
+            app.Schedule([this]() {
                 power_save_timer_->WakeUp();
-                display_->SetChatMessage("system", "");
+                QuietDown();
             });
             return;
         }
@@ -2100,6 +2113,19 @@ private:
             settings.SetInt("mode", wake_mode_);
         }
         UpdateWakeWord();
+    }
+
+    // Main task, pet only: a tap never starts a conversation, but it ends what is going on
+    void QuietDown() {
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if (state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+            app.EndConversation();
+        } else if (state == kDeviceStateNotifying) {
+            app.CancelNotification();
+        } else if (state == kDeviceStateIdle) {
+            display_->SetChatMessage("system", "");  // A reminder's text: back to the pet
+        }
     }
 
     // Main task, from the phone app

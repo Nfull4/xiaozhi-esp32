@@ -70,7 +70,12 @@ public:
         }
     }
 
-    void SetBaseRotation(int tenths) { base_rotation_ = tenths; }
+    void SetBaseRotation(int tenths) {
+        if (base_rotation_ != tenths) {
+            base_rotation_ = tenths;
+            if (visible()) MeasureOverhang();
+        }
+    }
 
     void ShowBadge(bool allowed) {
         const bool show = allowed && !active_ && badge_ != nullptr && pet_.Needs();
@@ -370,7 +375,7 @@ private:
         tint_ = lv_obj_create(box_);
         lv_obj_remove_style_all(tint_);
         lv_obj_set_size(tint_, 336, 336);
-        lv_obj_add_flag(tint_, LV_OBJ_FLAG_IGNORE_LAYOUT);
+        lv_obj_add_flag(tint_, LV_OBJ_FLAG_FLOATING);  // Does not change the size of the box
         lv_obj_center(tint_);
         lv_obj_set_style_bg_opa(tint_, LV_OPA_COVER, 0);
         lv_obj_set_style_blend_mode(tint_, LV_BLEND_MODE_MULTIPLY, 0);
@@ -511,6 +516,7 @@ private:
             scene_ = Scene::kNone;  // Broken off, does not count
         }
         ClearParticles();
+        Finish();  // Gives the pictures of the menu and of a find back
         ClearGear();
         Hide(root_, true);
         Hide(back_, true);
@@ -630,17 +636,23 @@ private:
             Refresh();
         } else if (menu == Menu::kBag) {
             for (int slot = 0; slot < BooPetItems::kSlots; slot++) {
-                const int worn = pet_.state().worn[slot];
-                const int item = worn >= 0 ? worn : pet_.FirstOwned(slot);
-                lv_obj_t* icon = button_icon_[slot + 1];
-                if (item >= 0 && thumbs_[slot].Render(item, 54, 54, 0)) {
-                    lv_image_set_src(icon, thumbs_[slot].dsc());
-                    lv_image_set_scale(icon, 256);
-                }
-                lv_obj_set_style_opa(icon, worn >= 0 ? 255 : 90, 0);
-                lv_obj_set_style_border_color(button_[slot + 1], lv_color_hex(worn >= 0 ? 0xE8B45A : 0x3A4858), 0);
+                ShowThumb(slot);
             }
         }
+    }
+
+    // What is worn at this place, on its button in the bag
+    void ShowThumb(int slot) {
+        const int worn = pet_.state().worn[slot];
+        const int item = worn >= 0 ? worn : pet_.FirstOwned(slot);
+        lv_obj_t* icon = button_icon_[slot + 1];
+        SetIcon(icon, BooPetIcons::kFragezeichen);  // Lets go of the old picture
+        if (item >= 0 && thumbs_[slot].Render(item, 54, 54, 0)) {
+            lv_image_set_src(icon, thumbs_[slot].dsc());
+            lv_image_set_scale(icon, 256);
+        }
+        lv_obj_set_style_opa(icon, worn >= 0 ? 255 : 90, 0);
+        lv_obj_set_style_border_color(button_[slot + 1], lv_color_hex(worn >= 0 ? 0xE8B45A : 0x3A4858), 0);
     }
 
     int ButtonAt(int x, int y) const {
@@ -697,9 +709,10 @@ private:
             }
             Toast(text, 1800);
             hop_ms_ = 260;
-            BuildGear();
+            BuildGear(slot);
             if (cb_.changed) cb_.changed();
-            return OpenMenu(Menu::kBag);
+            idle_ms_ = 0;
+            return ShowThumb(slot);
         }
         switch (i) {
             case 0:
@@ -728,6 +741,8 @@ private:
         scene_x_ = 0;  // The scene before may have been broken off
         lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
         Hide(prop_, true);
+        Hide(found_, true);
+        found_picture_.Free();
         OpenMenu(Menu::kMain);
         Refresh();
         lv_image_set_scale(prop_, 256);
@@ -842,6 +857,7 @@ private:
                         lv_image_set_src(found_, found_picture_.dsc());
                         Hide(found_, false);
                     }
+                    find_ = -1;  // Seen, even if something interrupts it now
                     Burst(BooPetIcons::kStern, 9);
                     Toast(find_text_.c_str(), 3200);
                     Play(Sound::kLevel);
@@ -852,7 +868,6 @@ private:
                                        found_picture_.dsc()->header.h / 2);
                 }
                 if (over) {
-                    find_ = -1;
                     Finish();
                     BuildGear();
                     hop_ms_ = 700;
@@ -960,29 +975,31 @@ private:
     }
 
     // ------------------------------------------------------------------ what it wears
-    void ClearGear() {
+    void ClearGear(int only = -1) {
         for (int i = 0; i < BooPetItems::kSlots; i++) {
+            if (only >= 0 && i != only) continue;
             if (gear_[i] != nullptr) {
                 lv_obj_delete(gear_[i]);
                 gear_[i] = nullptr;
             }
             gear_picture_[i].Free();
         }
-        if (overhang_ > 0) {
+        if (only < 0 && overhang_ > 0) {
             overhang_ = 0;
             lv_obj_refresh_ext_draw_size(box_);
         }
     }
 
-    void BuildGear() {
-        ClearGear();
+    // only: this place, the others stay as they are
+    void BuildGear(int only = -1) {
+        ClearGear(only);
         const int width = lv_image_get_src_width(image_), height = lv_image_get_src_height(image_);
         const auto& body = BooPetGear::BodyFor(width);
         // The figure may be shown smaller than it is
         const float scale = lv_image_get_scale(image_) / 256.0f * (width > 0 ? static_cast<float>(width) / body.width : 1);
         for (int slot = 0; slot < BooPetItems::kSlots; slot++) {
             const int item = pet_.state().worn[slot];
-            if (item < 0) {
+            if (item < 0 || (only >= 0 && slot != only)) {
                 continue;
             }
             const bool pal = slot == BooPetItems::kPal;
@@ -1008,9 +1025,18 @@ private:
             lv_obj_align(o, LV_ALIGN_CENTER, static_cast<int>(std::lround(mx)), static_cast<int>(std::lround(my)));
             lv_image_set_pivot(o, static_cast<int>(std::lround(w / 2.0f - mx)), static_cast<int>(std::lround(h / 2.0f - my)));
         }
-        lv_obj_move_to_index(tint_, -1);  // Colours the things too
+        // From the head to the hand, the hand is in front, and the tint colours everything
+        for (int i = 0; i < BooPetItems::kPal; i++) {
+            if (gear_[i] != nullptr) lv_obj_move_to_index(gear_[i], -1);
+        }
+        lv_obj_move_to_index(tint_, -1);
+        MeasureOverhang();
+        gear_turn_ = 0;
+    }
+
+    void MeasureOverhang() {
         // A hat reaches over the edge of the figure's box, which would cut it off
-        overhang_ = 0;
+        overhang_ = base_rotation_ % 900 != 0 ? 130 : 0;  // Tilted, the corners stick out
         lv_obj_update_layout(box_);
         lv_area_t in, out;
         lv_obj_get_coords(box_, &in);
@@ -1020,7 +1046,6 @@ private:
             overhang_ = std::max<int>({overhang_, in.x1 - out.x1, in.y1 - out.y1, out.x2 - in.x2, out.y2 - in.y2});
         }
         lv_obj_refresh_ext_draw_size(box_);
-        gear_turn_ = 0;
     }
 
     void StepGear(int turn) {

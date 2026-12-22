@@ -31,7 +31,7 @@ void Things() {
     assert(q.ToggleWear(first.found) && q.state().worn[BooPetItems::kItems[first.found].slot] == -1);
     // Damaged things are ignored, the rest stays
     assert(q.Load("2;50;50;80;80;60;60;0;0;0;0;0;70;0;0;0;0;0;1;1;1797940800;1797940800|9x3|ZZZZZ|999999"));
-    assert(q.state().items[0] == 0 && q.state().items[2] == 3 && q.state().worn[0] == -1 && q.state().unlucky == 100);
+    assert(q.state().items[0] == 0 && q.state().items[2] == 3 && q.state().worn[0] == -1 && q.state().unlucky == 999999);
     // Never longer than five tries, in the end everything is there
     int since = 0, longest = 0, finds = 0;
     int64_t t = t0;
@@ -42,14 +42,38 @@ void Things() {
         const auto r = i % 2 ? p.Wash() : p.Trained(30);
         if (!r.ok()) continue;
         ++since;
+        bool more = false;  // Is there anything left to find at this level?
+        for (int n = 0; n < BooPetItems::kCount; n++) {
+            more |= BooPetItems::kItems[n].level <= p.level() && p.state().items[n] < BooPetItems::kMaxLevel;
+        }
+        if (!more && r.found < 0) since = 0;
         if (r.found >= 0) ++finds, longest = std::max(longest, since), since = 0;
         if (i == 1500) {
             for (int n = 0; n < BooPetItems::kCount; n++) assert(p.state().items[n] == BooPetItems::kMaxLevel);
         }
     }
+    printf("Funde %d, laengste Pause %d\n", finds, longest);
     assert(finds > 40 && longest <= 5);  // Some came as a present for a new level
     for (int n : p.state().worn) assert(n >= 0);
     assert(p.Help(BooPetItems::kFun) < 1 && p.Help(BooPetItems::kFun) >= 0.5f);
+    BooPet greedy;  // Many actions without any time passing
+    greedy.Advance(t0);
+    int quick = 0, extra = 0;
+    for (int i = 0; i < 3000; i++) {
+        BooPet::Result r;
+        switch (i % 6) {
+            case 0: r = greedy.Feed(BooPet::Food::kCarrot); break;
+            case 1: r = greedy.Medicine(); break;
+            case 2: r = greedy.Toilet(); break;
+            case 3: r = greedy.Wash(); break;
+            case 4: r = greedy.MayPlay().ok() ? greedy.Trained(10) : r; break;
+            default: r = greedy.ToggleSleep(); break;
+        }
+        quick += r.found >= 0;
+        extra += r.level_up;
+    }
+    printf("Ohne Pause: %d Funde, %d Stufen\n", quick, extra);
+    assert(quick <= BooPet::kFindsPerDay + extra && extra < 6);
     assert(p.Load(p.Save()) && p.Json(t).size() < 700);
     p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0);
 }

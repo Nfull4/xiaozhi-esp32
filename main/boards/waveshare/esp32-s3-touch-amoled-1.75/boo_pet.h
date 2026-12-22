@@ -47,11 +47,13 @@ public:
         int64_t born = 0, last = 0;
         uint8_t items[BooPetItems::kCount] = {};  // 0 not found yet, up to kMaxLevel
         int8_t worn[BooPetItems::kSlots] = {-1, -1, -1, -1, -1};
+        int find_day = 0, finds_today = 0;
         int unlucky = 100;  // Tries without a find, so many that the first one succeeds
     };
 
     static constexpr int kScenes = 5;
     static constexpr int kMaxPiles = 3;
+    static constexpr int kFindsPerDay = 8;
 
     const State& state() const { return s_; }
     static int SceneLevel(int scene) {
@@ -234,7 +236,7 @@ public:
         const float over = s_.food + v.food - 100;
         s_.food = Limit(s_.food + v.food);
         s_.fun = Limit(s_.fun + v.fun);
-        s_.energy = Limit(s_.energy + v.energy);
+        s_.energy = Limit(s_.energy + (over > 0 ? 0 : v.energy));  // A full belly gives no strength
         s_.toilet = Limit(s_.toilet + v.toilet);
         s_.belly = Limit(s_.belly + v.belly + (over > 0 ? over * 1.8f : 0));
         ++s_.meals;
@@ -302,12 +304,13 @@ public:
                 s_.fun = Limit(s_.fun - 10);
                 return Done(Act::kWakeUp, "Gähn, ich war noch müde.", 0);
             }
-            return Done(Act::kWakeUp, "Guten Morgen!", 1);
+            return Done(Act::kWakeUp, "Guten Morgen!", s_.energy - slept_from_ >= 10 ? 2 : 0);
         }
         if (s_.toilet >= 75) return Refuse("Zuerst muss ich aufs Klo!");
         if (s_.energy > 85) return Refuse("Ich bin hellwach!");
         s_.sleeping = true;
-        return Done(Act::kSleep, "Gute Nacht!", 1);
+        slept_from_ = s_.energy;
+        return Done(Act::kSleep, "Gute Nacht!", 0);
     }
 
     // Before a game or a training starts
@@ -380,7 +383,7 @@ public:
     std::string Save() const {
         char b[320];
         snprintf(b, sizeof(b),
-                 "2;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.2f;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lld;%lld",
+                 "1;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.2f;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lld;%lld",
                  s_.food, s_.fun, s_.energy, s_.clean, s_.love, s_.toilet, s_.belly, s_.misery,
                  s_.piles, s_.sick, s_.sleeping, s_.xp, s_.strength, s_.record, s_.meals, s_.games,
                  s_.trainings, s_.scene, s_.sound, static_cast<long long>(s_.born),
@@ -392,7 +395,7 @@ public:
         text += '|';
         for (const int item : s_.worn) text += item < 0 ? '-' : static_cast<char>('A' + item);
         text += '|';
-        text += std::to_string(s_.unlucky);
+        text += std::to_string(s_.unlucky) + "|" + std::to_string(s_.find_day) + "|" + std::to_string(s_.finds_today);
         return text;
     }
 
@@ -500,7 +503,13 @@ private:
                 s.worn[i] = static_cast<int8_t>(item);
             }
         }
-        if (*p == '|') s.unlucky = std::clamp(std::atoi(p + 1), 0, 100);
+        int* const rest[] = {&s.unlucky, &s.find_day, &s.finds_today};
+        for (int* value : rest) {
+            if (*p != '|') return;
+            char* end = nullptr;
+            *value = static_cast<int>(std::clamp(std::strtol(p + 1, &end, 10), 0L, 1000000L));
+            p = end;
+        }
     }
 
     int Random(int count) {
@@ -511,6 +520,16 @@ private:
     // chance in percent. After four tries without luck the fifth one always succeeds.
     void Find(Result& r, int chance) {
         if (chance <= 0) {
+            return;
+        }
+        // Enough for a day, otherwise everything would be found in an hour. Presents for a new
+        // level always come.
+        const int day = static_cast<int>(s_.last / 86400);
+        if (day != s_.find_day) {
+            s_.find_day = day;
+            s_.finds_today = 0;
+        }
+        if (chance < 100 && s_.finds_today >= kFindsPerDay) {
             return;
         }
         if (s_.unlucky < 4 && Random(100) >= chance) {
@@ -530,6 +549,7 @@ private:
         int pick = Random(sum), item = 0;
         while ((pick -= weight(item)) >= 0) ++item;
         s_.unlucky = 0;
+        ++s_.finds_today;
         ++s_.items[item];
         r.found = item;
         r.found_text = s_.items[item] == 1
@@ -600,6 +620,7 @@ private:
 
     State s_;
     uint32_t seed_ = 20261222;
+    float slept_from_ = 100;
 };
 
 #endif  // BOO_PET_H
