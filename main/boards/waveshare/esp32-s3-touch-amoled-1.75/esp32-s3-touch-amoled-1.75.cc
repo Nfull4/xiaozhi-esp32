@@ -14,6 +14,7 @@
 #include "i2c_device.h"
 #include "display/lvgl_display/lvgl_theme.h"
 
+#include <esp_event.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_sleep.h>
@@ -714,6 +715,9 @@ private:
         if (now >= BooPet::kValidClock) {
             return now;
         }
+        if (pet_base_ == 0 && pet_.state().last == 0 && !Application::GetInstance().IsOffline()) {
+            return now;  // A new pet waits for the right time, it comes in a moment
+        }
         const int64_t uptime = esp_timer_get_time() / 1000000;
         if (pet_base_ == 0) {
             constexpr int64_t kNeverHeard = 1797900000;  // December 2026
@@ -1174,7 +1178,10 @@ private:
     }
 
     // ---------------------------------------------------------------- without a network
-    virtual int ConnectTimeoutSeconds() const override { return 15; }
+    virtual int ConnectTimeoutSeconds() const override {
+        // Without the pictures there is nothing to play with, so give the download more time
+        return Settings("assets", false).GetString("download_url").empty() ? 15 : 60;
+    }
 
     virtual bool PretendNoNetwork() override { return offline_test_; }
 
@@ -1194,8 +1201,7 @@ private:
         }
         if (!app.StartOffline()) {
             if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-                wifi.StopStation();
-                StartWifiConfigMode();
+                PostStation(kStationSetup);
             }
             return;
         }
@@ -1212,10 +1218,32 @@ private:
         display_->PetSay("Kein Netz. Spielen wir!", 3500);
     }
 
+    // Stopping waits for running event handlers, and these wait for the manager that is being
+    // stopped. So it happens inside the event loop, where the two can never meet.
+    enum StationAction : int32_t { kStationStop, kStationRestart, kStationSetup };
+    static constexpr const char* kStationEvent = "BOO_STATION";
+
+    void PostStation(StationAction action) {
+        esp_event_post(kStationEvent, action, nullptr, 0, pdMS_TO_TICKS(200));
+    }
+
+    static void OnStationEvent(void* arg, esp_event_base_t, int32_t action, void*) {
+        auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(arg);
+        auto& wifi = WifiManager::GetInstance();
+        if (wifi.IsConnected() || wifi.IsConfigMode()) {
+            return;  // Found one in the meantime
+        }
+        wifi.StopStation();
+        if (action == kStationRestart) {
+            wifi.StartStation();
+        } else if (action == kStationSetup) {
+            Application::GetInstance().Schedule([self]() { self->StartWifiConfigMode(); });
+        }
+    }
+
     void StartSearch() {
         offline_test_ = false;
-        WifiManager::GetInstance().StopStation();  // Begin anew, the pauses between scans grow
-        WifiManager::GetInstance().StartStation();
+        PostStation(kStationRestart);  // Begin anew, the pauses between scans grow
         searching_ = true;
         search_change_ = search_ticks_ + 2;
     }
@@ -1230,7 +1258,7 @@ private:
             return;
         }
         if (searching_) {
-            WifiManager::GetInstance().StopStation();
+            PostStation(kStationStop);
             searching_ = false;
             search_change_ = search_ticks_ + (search_ticks_ < 60 ? 6 : 20);
         } else {
@@ -1248,6 +1276,7 @@ private:
             setup_offer_until_us_ = 0;
             esp_timer_stop(network_timer_);
             Application::GetInstance().LeaveOffline();
+            UpdateWakeWord();
             EnterWifiConfigMode();
             return;
         }
@@ -1284,8 +1313,13 @@ private:
             auto& app = Application::GetInstance();
             const bool back = event == NetworkEvent::Connected && app.IsOffline();
             callback(event, data);
-            if (back) {
-                app.Schedule([this]() { BackOnline(); });  // Runs after the event was handled
+            if (event == NetworkEvent::Connected) {
+                app.Schedule([this, back]() {  // Runs after the event was handled
+                    if (back) {
+                        BackOnline();
+                    }
+                    UpdateWakeWord();
+                });
             }
         });
     }
@@ -1299,7 +1333,6 @@ private:
         offline_seconds_ = static_cast<int>((esp_timer_get_time() - offline_since_us_) / 1000000);
         offline_pet_ms_ = display_->pet_average_ms();
         offline_pet_ = display_->PetVisible();
-        UpdateWakeWord();
         if (pet_opened_) {
             pet_opened_ = false;  // Nobody touched it, so show the usual face
             display_->ShowPet(false);
@@ -1310,6 +1343,7 @@ private:
     // im Akkubetrieb nach 10 Minuten ausschalten.
     void CheckOffline() {
         if (Application::GetInstance().IsOffline()) {
+            offline_checks_ = 0;
             Application::GetInstance().Schedule([this]() { SearchTick(); });
             return;
         }
@@ -1631,6 +1665,9 @@ private:
         const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random());
         display_->PlayGesture(remark.gesture);
         // In a conversation or without network the gesture has to do
+        if (app.IsOffline()) {
+            return;
+        }
         app.PlayNotification(
             BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(remark.text)), "Boo",
             remark.text, display_->HasFace("shaken") ? "shaken" : remark.emotion);
@@ -1841,7 +1878,7 @@ private:
             return;
         }
         const auto state = Application::GetInstance().GetDeviceState();
-        const bool ready = state == kDeviceStateIdle || state == kDeviceStateListening ||
+        const bool ready = (state == kDeviceStateIdle && !Application::GetInstance().IsOffline()) || state == kDeviceStateListening ||
                            state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
         if (!ready && state != kDeviceStateUpgrading && ++finger_tries_ < 45) {
             return;  // Still starting, the network comes later
@@ -2055,6 +2092,8 @@ public:
             }
         }
         WifiBoard::StartNetwork();
+        // After it, because it creates the event loop
+        esp_event_handler_register(kStationEvent, ESP_EVENT_ANY_ID, OnStationEvent, this);
         InitializeOrientation();
         Application::GetInstance().SetAlarmsHandler(BooAlarm::SetFromJson);
         BooAlarm::Start([this]() { power_save_timer_->WakeUp(); });

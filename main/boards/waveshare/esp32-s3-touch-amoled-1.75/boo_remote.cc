@@ -458,7 +458,8 @@ void TakeFromStartRequest() {
     esp_timer_create_args_t args = {};
     args.callback = [](void*) {
         Application::GetInstance().Schedule([]() {
-            if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
+                Application::GetInstance().IsOffline()) {
                 return;
             }
             esp_timer_stop(timer);

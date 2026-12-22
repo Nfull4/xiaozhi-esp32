@@ -165,7 +165,7 @@ namespace {
 void Check() {
     auto& app = Application::GetInstance();
     const auto state = app.GetDeviceState();
-    const bool offline = state == kDeviceStateWifiConfiguring;
+    const bool offline = state == kDeviceStateWifiConfiguring || app.IsOffline();
     if (state != kDeviceStateIdle && !offline) {
         return;  // Busy, for example in a conversation: ring afterwards
     }

@@ -321,9 +321,13 @@ void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     auto state = GetDeviceState();
 
-    const bool was_offline = offline_.exchange(false);
+    if (offline_ && state == kDeviceStateNotifying) {
+        StopNotification();
+        state = GetDeviceState();
+    }
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
-        (state == kDeviceStateIdle && was_offline && !protocol_)) {
+        (state == kDeviceStateIdle && offline_ && !protocol_)) {
+        offline_ = false;
         // Network is ready, start activation
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
