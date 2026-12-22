@@ -30,3 +30,10 @@ the screen and the BOOT button still start a conversation. Status: `"wake":{"tex
 `"power":{...,"amp":bool}` shows whether the speaker amplifier is on (in idle it is switched off after 10 s
 without sound, and on again before a conversation or notification). The screen-off state and deep sleep put the panel into sleep-in; deep sleep also
 switches the motion sensor off. Host test: `g++ -std=c++17 -I. tests/boo_wake_mode_test.cc -o /tmp/w && /tmp/w`.
+
+## Pet mode (2.17)
+
+Swipe sideways on the screen to open or leave it. `boo_pet.h` holds the rules (host test
+`tests/boo_pet_test.cc`), `boo_pet_view.h` the screen, `boo_pet_icons.*` the generated drawings.
+The state is kept in NVS `pet/state`. The phone app uses `{"pet":{"do":"apfel"}}` and `{"say":"..."}`
+in `/boo/set`, the status has a `pet` member, by voice the tools `self.pet.status` and `self.pet.care`.

@@ -3,6 +3,7 @@
 #include "application.h"
 #include "audio_codec.h"
 #include "boo_alarm.h"
+#include "boo_remarks.h"
 #include "boo_finger.h"
 #include "boo_wake_mode.h"
 #include "backlight.h"
@@ -39,6 +40,7 @@ std::function<std::string()> extra_status_;
 std::function<void(int, int, bool)> orientation_;
 std::function<void(int, bool)> shake_;
 std::function<void(int)> boot_mode_;
+std::function<void(const BooRemote::PetCommand&)> pet_;
 std::function<void(int)> wake_mode_;
 
 bool IsAuthorized(httpd_req_t* req) {
@@ -201,7 +203,8 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
+// "pet":{"do":"apfel","show":0|1,"szene":0-4,"ton":0|1,"erinnern":0|1,"neu":true},
+// "say":"up to 200 bytes, spoken by the server's voice","boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
 // 2 only on USB power),"shake":0|1,"shake_test":true,
 //"alarms":[...],"finger":{"enroll":3}|{"cancel":true}|{"delete":3}|{"clear":true},"reboot":true}.
 // 0 minutes switches the step off. A finger command that cannot be done (no sensor, enrollment
@@ -277,6 +280,24 @@ Applied Apply(const std::string& body) {
                                   item->valueint <= BooWakeMode::kUsbOnly
                               ? item->valueint
                               : -1;
+    BooRemote::PetCommand pet;
+    item = cJSON_GetObjectItem(root, "pet");
+    const bool has_pet = cJSON_IsObject(item);
+    if (has_pet) {
+        const auto number = [item](const char* name, int max) {
+            const cJSON* v = cJSON_GetObjectItem(item, name);
+            return cJSON_IsNumber(v) && v->valueint >= 0 && v->valueint <= max ? v->valueint : -1;
+        };
+        const cJSON* action = cJSON_GetObjectItem(item, "do");
+        pet.action = cJSON_IsString(action) ? action->valuestring : "";
+        pet.show = number("show", 1);
+        pet.scene = number("szene", 4);
+        pet.sound = number("ton", 1);
+        pet.remind = number("erinnern", 1);
+        pet.restart = cJSON_IsTrue(cJSON_GetObjectItem(item, "neu"));
+    }
+    item = cJSON_GetObjectItem(root, "say");
+    const std::string say = cJSON_IsString(item) && strlen(item->valuestring) <= 200 ? item->valuestring : "";
     std::string wake;
     item = cJSON_GetObjectItem(root, "wake");
     if (cJSON_IsObject(item) && cJSON_IsString(cJSON_GetObjectItem(item, "text")) &&
@@ -316,7 +337,7 @@ Applied Apply(const std::string& body) {
     cJSON_Delete(alarms);
     // Settings are written on the main task like all other changes
     app.Schedule([volume, brightness, dim_min, off_min, orient_mode, orient_dir, orient_calibrate,
-                  shake, shake_test, boot_mode, wake_mode, wake, assets_url]() {
+                  shake, shake_test, boot_mode, wake_mode, wake, assets_url, has_pet, pet, say]() {
         auto& board = Board::GetInstance();
         if (wake_up_) {
             wake_up_();
@@ -352,6 +373,13 @@ Applied Apply(const std::string& body) {
         }
         if (wake_mode >= 0 && wake_mode_) {
             wake_mode_(wake_mode);
+        }
+        if (has_pet && pet_) {
+            pet_(pet);
+        }
+        if (!say.empty()) {
+            Application::GetInstance().PlayNotification(
+                BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(say)), "Boo", say, "happy");
         }
         if (!wake.empty()) {
             Settings settings("wake", true);
@@ -428,6 +456,7 @@ void BooRemote::Start(std::function<void()> wake_up,
                       std::function<void(int, int, bool)> orientation,
                       std::function<void(int, bool)> shake, std::function<void(int)> boot_mode,
                       std::function<void(int)> wake_mode,
+                      std::function<void(const PetCommand&)> pet,
                       std::function<std::string()> extra_status) {
     static httpd_handle_t server = nullptr;
     static bool started = false;
@@ -437,6 +466,7 @@ void BooRemote::Start(std::function<void()> wake_up,
     shake_ = std::move(shake);
     boot_mode_ = std::move(boot_mode);
     wake_mode_ = std::move(wake_mode);
+    pet_ = std::move(pet);
     if (!started) {
         started = true;
         AddTools();

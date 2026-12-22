@@ -31,6 +31,7 @@
 #include "boo_battery.h"
 #include "boo_finger.h"
 #include "boo_gesture.h"
+#include "boo_pet_view.h"
 #include "boo_orientation.h"
 #include "boo_remarks.h"
 #include "boo_remote.h"
@@ -162,6 +163,20 @@ private:
     BooGesture gesture_;
     BooBattery battery_;
     std::atomic<int> shown_battery_ = -1;  // level, plus 1000 while charging
+    // Pet mode, everything under the display lock
+    BooPet pet_;
+    std::unique_ptr<BooPetView> pet_view_;
+    lv_timer_t* pet_timer_ = nullptr;
+    bool pet_dirty_ = false;
+    bool pet_face_ = false;    // SetEmotion comes from the pet itself
+    bool pet_paused_ = false;  // The screen is off
+    bool pet_remind_ = true;   // Thought bubble on the normal screen
+    std::string emotion_ = "neutral";  // What the normal screen wants to show
+    std::string pet_text_;
+    int64_t pet_saved_us_ = 0;
+    int64_t pet_step_us_ = 0;
+    int64_t pet_advanced_us_ = -60 * 1000000LL;
+    int pet_slowest_ms_ = 0;  // Longest time between two pictures, for the status
 
     // Pictures come in different sizes. Fill the space below the status line, never enlarge.
     void FitRobot() {
@@ -313,6 +328,12 @@ public:
     // Mal neu geoeffnet und der Roboter springt sichtbar auf das erste Bild zurueck.
     virtual bool SetEmotion(const char* emotion) override {
         DisplayLockGuard lock(this);
+        if (!pet_face_ && emotion != nullptr) {
+            emotion_ = emotion;
+            if (pet_view_ != nullptr && pet_view_->visible()) {
+                return true;  // Shown when the pet mode ends
+            }
+        }
         auto theme = static_cast<LvglTheme*>(current_theme_);
         auto collection = theme != nullptr ? theme->emoji_collection() : nullptr;
         const LvglImage* image =
@@ -330,6 +351,7 @@ public:
     // Nothing to draw while the screen is off
     void PauseMotion(bool pause) {
         DisplayLockGuard lock(this);
+        pet_paused_ = pause;
         if (gif_controller_ == nullptr) {
             return;
         }
@@ -361,6 +383,155 @@ public:
         }
         // LVGL turns images clockwise for positive values, in tenths of a degree
         gesture_.SetBaseRotation(-extra_ccw * 10);
+        if (pet_view_ != nullptr) {
+            pet_view_->SetBaseRotation(-extra_ccw * 10);
+        }
+    }
+
+    // A touch reads the panel, which does not turn with the picture
+    void PanelToPicture(int& x, int& y) {
+        DisplayLockGuard lock(this);
+        const int px = x;
+        const int py = y;
+        switch (lv_display_get_rotation(display_)) {
+            case LV_DISPLAY_ROTATION_90: x = DISPLAY_WIDTH - 1 - py; y = px; break;
+            case LV_DISPLAY_ROTATION_180: x = DISPLAY_WIDTH - 1 - px; y = DISPLAY_HEIGHT - 1 - py; break;
+            case LV_DISPLAY_ROTATION_270: x = py; y = DISPLAY_HEIGHT - 1 - px; break;
+            default: break;
+        }
+    }
+
+    // ---------------------------------------------------------------- pet mode
+    bool PetVisible() {
+        DisplayLockGuard lock(this);
+        return pet_view_ != nullptr && pet_view_->visible();
+    }
+
+    void ShowPet(bool on) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ == nullptr || pet_view_->active() == on) {
+            return;
+        }
+        AdvancePet();
+        if (on) {
+            gesture_.Stop();
+        }
+        pet_view_->SetActive(on);
+        pet_slowest_ms_ = 0;
+        pet_step_us_ = 0;
+        ArrangePet();
+    }
+
+    void PetTap(int x, int y) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ != nullptr) {
+            pet_view_->OnTap(x, y);
+        }
+    }
+
+    bool PetShake() {
+        DisplayLockGuard lock(this);
+        return pet_view_ != nullptr && pet_view_->OnShake();
+    }
+
+    // Care from the phone app or by voice. Returns what the figure says.
+    std::string PetCare(const std::string& action, bool show) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ == nullptr) {
+            return "";
+        }
+        AdvancePet();
+        if (show) {
+            ShowPet(true);
+            if (pet_view_->playing()) {
+                return pet_text_ = "Moment, ich spiele gerade!";
+            }
+        }
+        BooPet::Result r;
+        BooPet::Food food = BooPet::Food::kApple;
+        if (action == "apfel" || action == "nudeln" || action == "kuchen" || action == "karotte") {
+            food = action == "apfel"    ? BooPet::Food::kApple
+                   : action == "nudeln" ? BooPet::Food::kPasta
+                   : action == "kuchen" ? BooPet::Food::kCake
+                                        : BooPet::Food::kCarrot;
+            r = pet_.Feed(food);
+        } else if (action == "klo") {
+            r = pet_.Toilet();
+        } else if (action == "waschen") {
+            r = pet_.Wash();
+        } else if (action == "medizin") {
+            r = pet_.Medicine();
+        } else if (action == "streicheln") {
+            r = pet_.Stroke();
+        } else if (action == "schlafen") {
+            r = pet_.ToggleSleep();
+        } else if (action == "sterne" || action == "training") {
+            r = pet_.MayPlay();
+            if (r.ok()) {
+                if (!pet_view_->visible()) {
+                    return pet_text_ = "Wisch auf meinem Bildschirm nach rechts, dann spielen wir.";
+                }
+                action == "sterne" ? pet_view_->StartStars() : pet_view_->StartTraining();
+                return pet_text_ = action == "sterne" ? "Los, fang die Sterne auf meinem Bildschirm!"
+                                                      : "Los, tipp oder schüttle mich!";
+            }
+        } else {
+            return "";
+        }
+        pet_text_ = r.text;
+        pet_view_->Do(r, food);
+        pet_dirty_ = true;
+        return pet_text_;
+    }
+
+    void ChangePet(int scene, int sound, int remind, bool restart) {
+        DisplayLockGuard lock(this);
+        if (restart) {
+            pet_.Restart(time(nullptr));
+            pet_text_ = "Hallo, da bin ich!";
+        }
+        if (scene >= 0) {
+            pet_.SetScene(scene);
+        }
+        if (sound >= 0) {
+            pet_.SetSound(sound != 0);
+        }
+        if (remind >= 0) {
+            pet_remind_ = remind != 0;
+        }
+        if (pet_view_ != nullptr) {
+            pet_view_->SceneryChanged();
+        }
+        pet_dirty_ = true;
+    }
+
+    std::string PetJson() {
+        DisplayLockGuard lock(this);
+        AdvancePet();
+        std::string json = pet_.Json(time(nullptr));
+        json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
+                ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
+                ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
+        return json;
+    }
+
+    // Main task only, writes to the settings memory
+    void SavePet() {
+        std::string state;
+        bool remind = true;
+        {
+            DisplayLockGuard lock(this);
+            if (pet_view_ == nullptr || pet_.state().last == 0) {
+                return;
+            }
+            state = pet_.Save();
+            remind = pet_remind_;
+            pet_dirty_ = false;
+            pet_saved_us_ = esp_timer_get_time();
+        }
+        Settings settings("pet", true);
+        settings.SetString("state", state);
+        settings.SetInt("remind", remind ? 1 : 0);
     }
 
     void PlayGesture(BooGesture::Kind kind) {
@@ -397,8 +568,19 @@ public:
                     lv_obj_set_style_text_color(notification_label_, theme->text_color(), 0);
                 }
             }
+            if (pet_view_ != nullptr) {
+                pet_view_->Say(notification, duration_ms);  // The status line is hidden there
+            }
         }
         SpiLcdDisplay::ShowNotification(notification, duration_ms);
+    }
+
+    virtual void SetPowerSaveMode(bool on) override {
+        SpiLcdDisplay::SetPowerSaveMode(on);
+        DisplayLockGuard lock(this);
+        if (pet_view_ != nullptr) {
+            pet_view_->SetDimmed(on);
+        }
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {
@@ -427,8 +609,106 @@ public:
         }
         if (emoji_box_ != nullptr && emoji_image_ != nullptr) {
             gesture_.Create(lv_screen_active(), emoji_box_, emoji_image_);
+            CreatePet();
         }
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+    }
+
+private:
+    static constexpr int kPetSlowMs = 1000;
+    static constexpr int kPetFastMs = 60;
+
+    void CreatePet() {
+        {
+            Settings settings("pet", false);
+            const std::string state = settings.GetString("state");
+            if (!state.empty() && !pet_.Load(state)) {
+                ESP_LOGW(TAG, "The pet's state is damaged, starting anew");
+            }
+            pet_remind_ = settings.GetInt("remind", 1) != 0;
+        }
+        BooPetView::Callbacks callbacks;
+        callbacks.sound = [](BooPetView::Sound sound) {
+            const std::string_view* sounds[] = {&Lang::Sounds::OGG_PET_TAP, &Lang::Sounds::OGG_PET_HAPPY,
+                                                &Lang::Sounds::OGG_PET_EAT, &Lang::Sounds::OGG_PET_SAD,
+                                                &Lang::Sounds::OGG_PET_LEVEL};
+            const std::string_view data = *sounds[static_cast<int>(sound)];
+            Application::GetInstance().Schedule([data]() {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.PlaySound(data);
+                }
+            });
+        };
+        callbacks.changed = [this]() { pet_dirty_ = true; };
+        callbacks.face = [this](const char* face) {
+            pet_face_ = true;
+            SetEmotion(face);
+            pet_face_ = false;
+        };
+        pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
+        pet_view_->Create(lv_screen_active(), emoji_box_, emoji_image_);
+        pet_timer_ = lv_timer_create(
+            [](lv_timer_t* timer) {
+                static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer))->PetTick();
+            },
+            kPetSlowMs, this);
+    }
+
+    // The status line belongs to the normal screen
+    void ArrangePet() {
+        const bool visible = pet_view_->visible();
+        if (status_bar_ != nullptr) {
+            visible ? lv_obj_add_flag(status_bar_, LV_OBJ_FLAG_HIDDEN)
+                    : lv_obj_remove_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (visible) {
+            if (low_battery_popup_ != nullptr) {
+                lv_obj_move_foreground(low_battery_popup_);
+            }
+        } else {
+            lv_obj_set_style_translate_y(emoji_box_, BooGesture::kBoxY, 0);
+            const std::string emotion = emotion_;
+            SetEmotion(emotion.c_str());
+        }
+        lv_timer_set_period(pet_timer_, visible ? kPetFastMs : kPetSlowMs);
+    }
+
+    void AdvancePet() {
+        pet_advanced_us_ = esp_timer_get_time();
+        pet_.Advance(time(nullptr));
+    }
+
+    // LVGL task, the lock is held
+    void PetTick() {
+        const int64_t now = esp_timer_get_time();
+        if (now - pet_advanced_us_ >= 30 * 1000000LL) {
+            AdvancePet();
+        }
+        // Every change soon, otherwise now and then because of the time that passes
+        const int64_t since_save = now - pet_saved_us_;
+        if ((pet_dirty_ && since_save > 20 * 1000000LL) || since_save > 900 * 1000000LL) {
+            pet_saved_us_ = now;
+            Application::GetInstance().Schedule([this]() { SavePet(); });
+        }
+        if (pet_paused_) {
+            pet_step_us_ = 0;
+            return;
+        }
+        const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if (pet_view_->active() && pet_view_->visible() != idle) {
+            pet_view_->Suspend(!idle);
+            ArrangePet();
+        }
+        pet_view_->ShowBadge(idle && pet_remind_);
+        if (!pet_view_->visible()) {
+            pet_step_us_ = 0;
+            return;
+        }
+        const int ms = pet_step_us_ == 0 ? kPetFastMs : static_cast<int>((now - pet_step_us_) / 1000);
+        pet_slowest_ms_ = std::max(pet_slowest_ms_, ms);
+        pet_step_us_ = now;
+        pet_view_->Tick(std::clamp(ms, 1, 250));
     }
 };
 
@@ -549,6 +829,9 @@ private:
     std::atomic<uint32_t> touch_taps_ = 0;
     std::atomic<uint32_t> touch_failures_ = 0;
     TaskHandle_t touch_task_ = nullptr;
+    std::atomic<int> last_touch_x_ = -1;  // In the picture, for the status
+    std::atomic<int> last_touch_y_ = -1;
+    std::atomic<int> last_touch_dx_ = 0;
     // Orientation from the QMI8658 motion sensor
     i2c_master_dev_handle_t imu_device_ = nullptr;
     std::atomic<int> orient_mode_ = BooOrientation::kOff;
@@ -602,6 +885,7 @@ private:
             return;
         }
         if (seconds > 14 * 86400 || pmic_->GetLevel() < kMinBatteryPercent) {
+            display_->SavePet();
             pmic_->PowerOff();
             return;
         }
@@ -621,6 +905,7 @@ private:
         if (esp_timer_create(&args, &guard) == ESP_OK) {
             esp_timer_start_once(guard, 10 * 1000000ULL);
         }
+        display_->SavePet();
         BooAlarm::SaveSleepStage(1);
         auto codec = GetAudioCodec();
         codec->EnableInput(false);
@@ -746,6 +1031,7 @@ private:
             return;
         }
         if (pmic_->GetLevel() < 8) {
+            display_->SavePet();
             pmic_->PowerOff();
             return;
         }
@@ -1008,7 +1294,7 @@ private:
     // The vendor driver never acknowledges a report, so the controller keeps the old one and
     // finger releases get lost. It also waits without a time limit, which blocks the battery and
     // audio chips on the same bus. Read and acknowledge the report directly instead.
-    TouchRead ReadTouch() {
+    TouchRead ReadTouch(int& x, int& y) {
         constexpr int kTimeoutMs = 20;
         const uint8_t reg[] = {0xD0, 0x00};
         uint8_t data[10] = {};
@@ -1023,6 +1309,11 @@ private:
         i2c_master_transmit(touch_device_, ack, sizeof(ack), kTimeoutMs);
         const bool valid = data[6] == 0xAB && data[0] != 0xAB;
         const bool touched = valid && (data[5] & 0x7F) > 0 && (data[0] & 0x0F) == 0x06;
+        if (touched) {
+            // The touch layer is mounted upside down compared with the picture
+            x = std::clamp(DISPLAY_WIDTH - 1 - ((data[1] << 4) | (data[3] >> 4)), 0, DISPLAY_WIDTH - 1);
+            y = std::clamp(DISPLAY_HEIGHT - 1 - ((data[2] << 4) | (data[3] & 0x0F)), 0, DISPLAY_HEIGHT - 1);
+        }
         return touched ? TouchRead::kTouched : TouchRead::kNoTouch;
     }
 
@@ -1112,6 +1403,9 @@ private:
         }
         ++shake_count_;
         power_save_timer_->WakeUp();
+        if (display_->PetShake()) {
+            return;  // An exercise in the pet mode
+        }
         const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random());
         display_->PlayGesture(remark.gesture);
         // In a conversation or without network the gesture has to do
@@ -1197,19 +1491,24 @@ private:
         bool pressed = false;
         int64_t last_touch_ms = 0;
         int failures = 0;
+        // Where the finger came down and where it was last
+        int start_x = 0;
+        int start_y = 0;
+        int x = 0;
+        int y = 0;
         while (true) {
             // The interrupt gives a fast reaction. Polling keeps taps working without it.
             touch_interrupts_ += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(pressed ? 30 : 150));
             const int64_t now_ms = esp_timer_get_time() / 1000;
-            switch (ReadTouch()) {
+            switch (ReadTouch(x, y)) {
                 case TouchRead::kTouched:
                     failures = 0;
                     last_touch_ms = now_ms;
                     if (!pressed) {
                         pressed = true;
-                        ESP_LOGI(TAG, "Screen tapped");
+                        start_x = x;
+                        start_y = y;
                         ++touch_taps_;
-                        OnScreenTap();
                     }
                     break;
                 case TouchRead::kNoTouch:
@@ -1226,8 +1525,41 @@ private:
             }
             if (pressed && now_ms - last_touch_ms > kReleaseMs) {
                 pressed = false;
+                OnTouched(start_x, start_y, x, y);
             }
         }
+    }
+
+    // Touch task, when the finger is lifted: a tap or a swipe
+    void OnTouched(int start_x, int start_y, int end_x, int end_y) {
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateStarting || screen_off_) {
+            return;  // Switched off with the button: nothing happens by accident in a pocket
+        }
+        display_->PanelToPicture(start_x, start_y);
+        display_->PanelToPicture(end_x, end_y);
+        const int dx = end_x - start_x;
+        const int dy = end_y - start_y;
+        const bool swipe = std::abs(dx) >= 90 && std::abs(dx) > 2 * std::abs(dy);
+        ESP_LOGI(TAG, "Touch %d,%d to %d,%d%s", start_x, start_y, end_x, end_y, swipe ? " swipe" : "");
+        last_touch_x_ = start_x;
+        last_touch_y_ = start_y;
+        last_touch_dx_ = dx;
+        if (display_->PetVisible()) {
+            app.Schedule([this, swipe, start_x, start_y]() {
+                power_save_timer_->WakeUp();
+                swipe ? display_->ShowPet(false) : display_->PetTap(start_x, start_y);
+            });
+            return;
+        }
+        if (swipe && app.GetDeviceState() == kDeviceStateIdle) {
+            app.Schedule([this]() {
+                power_save_timer_->WakeUp();
+                display_->ShowPet(true);
+            });
+            return;
+        }
+        OnScreenTap();
     }
 
     void OnScreenTap() {
@@ -1236,10 +1568,6 @@ private:
             return;
         }
         last_tap_ms_ = now_ms;
-        auto& app = Application::GetInstance();
-        if (app.GetDeviceState() == kDeviceStateStarting || screen_off_) {
-            return;  // Switched off with the button: nothing happens by accident in a pocket
-        }
         // Antippen: im Leerlauf Zuhoeren starten, waehrend Zuhoeren/Sprechen das Gespraech beenden
         app.Schedule([this]() {
             power_save_timer_->WakeUp();
@@ -1379,6 +1707,20 @@ private:
         UpdateWakeWord();
     }
 
+    // Main task, from the phone app
+    void ChangePet(const BooRemote::PetCommand& command) {
+        if (command.scene >= 0 || command.sound >= 0 || command.remind >= 0 || command.restart) {
+            display_->ChangePet(command.scene, command.sound, command.remind, command.restart);
+        }
+        const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if (command.show >= 0 && (idle || command.show == 0)) {
+            display_->ShowPet(command.show != 0);
+        }
+        if (!command.action.empty()) {
+            display_->PetCare(command.action, idle && !screen_off_);
+        }
+    }
+
     // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
@@ -1388,6 +1730,20 @@ private:
             PropertyList(), [this](const PropertyList& properties) {
                 EnterWifiConfigMode();
                 return true;
+            });
+        mcp_server.AddTool("self.pet.status",
+            "Your own state as a virtual pet: mood, food, fun, energy, cleanliness, love (0 bad, 100 "
+            "good), toilet and belly ache (0 good, 100 bad), level. Use it when the user asks how you "
+            "are, whether you are hungry, tired or need something. Answer in the first person.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue { return display_->PetJson(); });
+        mcp_server.AddTool("self.pet.care",
+            "The user cares for you as a virtual pet. action is one of: apfel, nudeln, kuchen, karotte "
+            "(feeds you), klo (toilet), waschen, medizin, streicheln, schlafen (sleep or wake up). "
+            "Returns what you say to it, repeat that in your own words.",
+            PropertyList({Property("action", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                const std::string text = display_->PetCare(properties["action"].value<std::string>(), false);
+                return text.empty() ? std::string("Unknown action") : text;
             });
     }
 
@@ -1422,10 +1778,14 @@ public:
                          [this](int enabled, bool try_now) { ChangeShake(enabled, try_now); },
                          [this](int mode) { ChangeBootMode(mode); },
                          [this](int mode) { ChangeWakeMode(mode); },
+                         [this](const BooRemote::PetCommand& command) { ChangePet(command); },
                          [this]() {
-                             return "\"finger\":" + BooFinger::GetStatusJson() + ",\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
+                             return "\"pet\":" + display_->PetJson() + ",\"finger\":" + BooFinger::GetStatusJson() + ",\"boot_mode\":" + std::to_string(boot_mode_) + ",\"screen_off\":" + (screen_off_ ? "true" : "false") + ",\"shake\":{\"on\":" + std::string(shake_enabled_ ? "true" : "false") + ",\"count\":" + std::to_string(shake_count_) + "},\"alarms\":" + BooAlarm::GetStatusJson() + ",\"touch\":{\"interrupts\":" + std::to_string(touch_interrupts_) +
                                     ",\"taps\":" + std::to_string(touch_taps_) +
                                     ",\"failures\":" + std::to_string(touch_failures_) +
+                                    ",\"x\":" + std::to_string(last_touch_x_) +
+                                    ",\"y\":" + std::to_string(last_touch_y_) +
+                                    ",\"dx\":" + std::to_string(last_touch_dx_) +
                                     "},\"i2c_failures\":" + std::to_string(I2cDevice::failures()) +
                                     ",\"power\":{\"battery\":" + (pmic_->HasBattery() ? "true" : "false") +
                                     ",\"usb\":" + (pmic_->HasUsbPower() ? "true" : "false") +

@@ -1,0 +1,469 @@
+#ifndef BOO_PET_H
+#define BOO_PET_H
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+// The pet mode's rules: what the figure needs, how it feels and what caring for it does.
+// Pure logic without LVGL or ESP-IDF, tested on the host. It never dies: long neglect makes it
+// ill and sad, medicine and care bring it back. Texts are German, the figure speaks itself.
+class BooPet {
+public:
+    enum class Mood {
+        kHappy, kContent, kSleeping, kSick, kOverfed, kToilet, kHungry, kTired, kDirty, kLonely,
+        kBored, kAngry
+    };
+    enum class Food { kApple, kPasta, kCake, kCarrot };
+    enum class Act {
+        kNone, kRefuse, kEat, kToilet, kWash, kMedicine, kStroke, kSleep, kWakeUp, kPlay, kTrain
+    };
+    struct Result {
+        Act act = Act::kNone;
+        std::string text;
+        bool level_up = false;
+        bool ok() const { return act != Act::kNone && act != Act::kRefuse; }
+    };
+
+    // Everything that is kept. Needs run from 0 (bad) to 100 (good), toilet and belly from 0
+    // (good) to 100 (bad).
+    struct State {
+        float food = 80, fun = 70, energy = 85, clean = 95, love = 70;
+        float toilet = 10, belly = 0, misery = 0;
+        int piles = 0;
+        bool sick = false, sleeping = false;
+        int xp = 0, strength = 0, record = 0, meals = 0, games = 0, trainings = 0;
+        int scene = 0;
+        bool sound = true;
+        int64_t born = 0, last = 0;
+    };
+
+    static constexpr int kScenes = 5;
+    static constexpr int kMaxPiles = 3;
+
+    const State& state() const { return s_; }
+    static int SceneLevel(int scene) {
+        static constexpr int kLevels[kScenes] = {1, 2, 3, 5, 7};
+        return scene >= 0 && scene < kScenes ? kLevels[scene] : 999;
+    }
+    int level() const { return 1 + static_cast<int>(std::sqrt(s_.xp / 25.0)); }
+    // Progress to the next level in percent
+    int progress() const {
+        const int l = level();
+        const int from = 25 * (l - 1) * (l - 1);
+        const int to = 25 * l * l;
+        return std::clamp((s_.xp - from) * 100 / (to - from), 0, 99);
+    }
+    int age_days(int64_t now) const {
+        return s_.born > 0 && now > s_.born ? static_cast<int>((now - s_.born) / 86400) : 0;
+    }
+
+    // now: seconds of the local wall clock, 0 while it is not known yet
+    void Advance(int64_t now) {
+        if (now < kValidClock) {
+            return;
+        }
+        if (s_.born == 0) {
+            s_.born = now;
+        }
+        if (s_.last == 0 || now < s_.last - 3600) {
+            s_.last = now;  // First start or the clock was corrected
+            return;
+        }
+        int64_t left = now - s_.last;
+        if (left <= 0) {
+            return;
+        }
+        // Away for long: count the last part only. Whoever was on holiday finds a hungry pet,
+        // not a ruined one.
+        constexpr int64_t kLongest = 30 * 3600;
+        int64_t t = s_.last;
+        if (left > kLongest) {
+            t = now - kLongest;
+            left = kLongest;
+        }
+        const bool away = left > 1800;
+        while (left > 0) {
+            const int64_t step = std::min<int64_t>(left, 600);
+            t += step;
+            left -= step;
+            Step(step / 3600.0f, t, away);
+        }
+        s_.last = now;
+    }
+
+    Mood mood() const {
+        if (s_.sleeping) return Mood::kSleeping;
+        if (s_.sick) return Mood::kSick;
+        if (s_.belly >= 60) return Mood::kOverfed;
+        const int bad = (s_.food < 20) + (s_.fun < 20) + (s_.energy < 15) + (s_.clean < 25) +
+                        (s_.love < 20);
+        if (bad >= 3) return Mood::kAngry;
+        if (s_.toilet >= 75) return Mood::kToilet;
+        if (s_.food < 30) return Mood::kHungry;
+        if (s_.energy < 20) return Mood::kTired;
+        if (s_.clean < 30 || s_.piles > 0) return Mood::kDirty;
+        if (s_.love < 28) return Mood::kLonely;
+        if (s_.fun < 28) return Mood::kBored;
+        return s_.food + s_.fun + s_.energy + s_.clean + s_.love >= 330 ? Mood::kHappy
+                                                                        : Mood::kContent;
+    }
+
+    // Something needs a hand now
+    bool Needs() const {
+        const Mood m = mood();
+        return m != Mood::kHappy && m != Mood::kContent && m != Mood::kSleeping;
+    }
+
+    static const char* MoodId(Mood m) {
+        switch (m) {
+            case Mood::kHappy: return "gluecklich";
+            case Mood::kContent: return "zufrieden";
+            case Mood::kSleeping: return "schlaeft";
+            case Mood::kSick: return "krank";
+            case Mood::kOverfed: return "ueberfuettert";
+            case Mood::kToilet: return "klo";
+            case Mood::kHungry: return "hungrig";
+            case Mood::kTired: return "muede";
+            case Mood::kDirty: return "schmutzig";
+            case Mood::kLonely: return "einsam";
+            case Mood::kBored: return "gelangweilt";
+            case Mood::kAngry: return "wuetend";
+        }
+        return "zufrieden";
+    }
+
+    static const char* MoodText(Mood m) {
+        switch (m) {
+            case Mood::kHappy: return "Mir geht es super!";
+            case Mood::kContent: return "Alles gut bei mir.";
+            case Mood::kSleeping: return "Pst, ich schlafe.";
+            case Mood::kSick: return "Ich bin krank.";
+            case Mood::kOverfed: return "Mein Bauch tut weh.";
+            case Mood::kToilet: return "Ich muss aufs Klo!";
+            case Mood::kHungry: return "Ich habe Hunger!";
+            case Mood::kTired: return "Ich bin so müde.";
+            case Mood::kDirty: return "Hier ist es schmutzig.";
+            case Mood::kLonely: return "Streichelst du mich?";
+            case Mood::kBored: return "Mir ist langweilig.";
+            case Mood::kAngry: return "Kümmer dich um mich!";
+        }
+        return "";
+    }
+
+    // The face for figures that have more than one
+    static const char* MoodFace(Mood m) {
+        switch (m) {
+            case Mood::kHappy: return "happy";
+            case Mood::kContent: return "neutral";
+            case Mood::kSleeping:
+            case Mood::kTired: return "sleepy";
+            case Mood::kToilet: return "surprised";
+            case Mood::kAngry: return "angry";
+            case Mood::kBored: return "thinking";
+            default: return "sad";
+        }
+    }
+
+    Result Feed(Food food) {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (s_.sick) return Refuse("Mir ist schlecht. Zuerst Medizin, bitte.");
+        if (s_.belly >= 60) return Refuse("Nein danke, mein Bauch tut weh.");
+        struct Values { float food, fun, energy, toilet, belly; };
+        static constexpr Values kValues[] = {
+            {15, 0, 2, 8, 0}, {32, 2, 5, 16, 0}, {18, 12, 4, 10, 14}, {12, 0, 5, 7, 0}};
+        const Values& v = kValues[static_cast<int>(food)];
+        const float over = s_.food + v.food - 100;
+        s_.food = Limit(s_.food + v.food);
+        s_.fun = Limit(s_.fun + v.fun);
+        s_.energy = Limit(s_.energy + v.energy);
+        s_.toilet = Limit(s_.toilet + v.toilet);
+        s_.belly = Limit(s_.belly + v.belly + (over > 0 ? over * 1.8f : 0));
+        ++s_.meals;
+        const char* text = "Mmh, danke!";
+        if (s_.belly >= 60) {
+            text = "Uff, das war zu viel!";
+        } else if (over > 0) {
+            text = "Puh, ich bin pappsatt.";
+        } else if (food == Food::kCake) {
+            text = "Kuchen! Du bist der Beste!";
+        } else if (s_.food < 45) {
+            text = "Lecker! Noch etwas?";
+        }
+        return Done(Act::kEat, text, over > 10 ? 0 : 3);
+    }
+
+    Result Toilet() {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (s_.toilet < 25) return Refuse("Ich muss gerade nicht.");
+        const bool urgent = s_.toilet >= 75;
+        s_.toilet = 0;
+        s_.belly = Limit(s_.belly - 25);
+        s_.fun = Limit(s_.fun + 3);
+        return Done(Act::kToilet, urgent ? "Puh, das war knapp!" : "Ah, viel besser!", 3);
+    }
+
+    Result Wash() {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (s_.clean > 92 && s_.piles == 0) return Refuse("Ich bin doch blitzblank!");
+        s_.clean = 100;
+        s_.piles = 0;
+        s_.fun = Limit(s_.fun + 4);
+        return Done(Act::kWash, "Alles sauber und frisch!", 3);
+    }
+
+    Result Medicine() {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (!s_.sick && s_.belly < 40) return Refuse("Ich bin doch gesund!");
+        s_.sick = false;
+        s_.misery = 0;
+        s_.belly = std::min(s_.belly, 10.0f);
+        s_.love = Limit(s_.love + 10);
+        // Enough strength to recover, otherwise it would fall ill again at once
+        s_.food = std::max(s_.food, 35.0f);
+        s_.clean = std::max(s_.clean, 40.0f);
+        return Done(Act::kMedicine, "Danke, jetzt geht es mir besser.", 3);
+    }
+
+    Result Stroke() {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        const bool lonely = s_.love < 28;
+        const bool enough = s_.love >= 99;
+        s_.love = Limit(s_.love + 7);
+        s_.fun = Limit(s_.fun + 1);
+        return Done(Act::kStroke, lonely ? "Endlich! Das tut gut." : enough ? "Hihi, das kitzelt!"
+                                                                           : "Das mag ich!",
+                    enough ? 0 : 1);
+    }
+
+    Result ToggleSleep() {
+        if (s_.sleeping) {
+            s_.sleeping = false;
+            if (s_.energy < 35) {
+                s_.fun = Limit(s_.fun - 10);
+                return Done(Act::kWakeUp, "Gähn, ich war noch müde.", 0);
+            }
+            return Done(Act::kWakeUp, "Guten Morgen!", 1);
+        }
+        if (s_.toilet >= 75) return Refuse("Zuerst muss ich aufs Klo!");
+        if (s_.energy > 85) return Refuse("Ich bin hellwach!");
+        s_.sleeping = true;
+        return Done(Act::kSleep, "Gute Nacht!", 1);
+    }
+
+    // Before a game or a training starts
+    Result MayPlay() const {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (s_.sick) return Refuse("Ich bin krank und mag nicht.");
+        if (s_.energy < 12) return Refuse("Ich bin zu müde zum Spielen.");
+        Result r;
+        r.act = Act::kPlay;
+        return r;
+    }
+
+    // points: stars caught, or 5 for a win, 2 for a draw, 1 for a loss
+    Result Played(int points, bool counts_for_record) {
+        points = std::clamp(points, 0, 60);
+        s_.fun = Limit(s_.fun + 10 + std::min(points, 15) * 2.0f);
+        s_.love = Limit(s_.love + 5);
+        s_.energy = Limit(s_.energy - 6);
+        s_.food = Limit(s_.food - 3);
+        ++s_.games;
+        const bool record = counts_for_record && points > s_.record;
+        if (record) {
+            s_.record = points;
+        }
+        char text[48];
+        if (!counts_for_record) {
+            snprintf(text, sizeof(text), "%s",
+                     points >= 5 ? "Du hast gewonnen!" : points >= 2 ? "Unentschieden!"
+                                                                    : "Ha, ich habe gewonnen!");
+        } else {
+            snprintf(text, sizeof(text), record ? "%d Sterne, neuer Rekord!" : "%d Sterne, super!",
+                     points);
+        }
+        return Done(Act::kPlay, text, 3 + std::min(points, 12));
+    }
+
+    Result Trained(int reps) {
+        reps = std::clamp(reps, 0, 99);
+        if (reps == 0) return Refuse("Beim nächsten Mal machst du mit!");
+        s_.strength += reps;
+        s_.energy = Limit(s_.energy - 10);
+        s_.food = Limit(s_.food - 7);
+        s_.clean = Limit(s_.clean - 6);
+        s_.fun = Limit(s_.fun + 6);
+        s_.love = Limit(s_.love + 3);
+        s_.belly = Limit(s_.belly - 15);
+        ++s_.trainings;
+        char text[48];
+        snprintf(text, sizeof(text), reps >= 25 ? "%d Mal! Ich bin so stark!" : "%d Mal geschafft!",
+                 reps);
+        return Done(Act::kTrain, text, 3 + std::min(reps / 3, 12));
+    }
+
+    bool SetScene(int scene) {
+        if (scene < 0 || scene >= kScenes || level() < SceneLevel(scene)) {
+            return false;
+        }
+        s_.scene = scene;
+        return true;
+    }
+    void SetSound(bool on) { s_.sound = on; }
+    void Restart(int64_t now) {
+        const bool sound = s_.sound;
+        s_ = State();
+        s_.sound = sound;
+        Advance(now);
+    }
+
+    // One line for the settings memory
+    std::string Save() const {
+        char b[320];
+        snprintf(b, sizeof(b),
+                 "1;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.1f;%.2f;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lld;%lld",
+                 s_.food, s_.fun, s_.energy, s_.clean, s_.love, s_.toilet, s_.belly, s_.misery,
+                 s_.piles, s_.sick, s_.sleeping, s_.xp, s_.strength, s_.record, s_.meals, s_.games,
+                 s_.trainings, s_.scene, s_.sound, static_cast<long long>(s_.born),
+                 static_cast<long long>(s_.last));
+        return b;
+    }
+
+    bool Load(const std::string& text) {
+        constexpr int kFields = 22;
+        double v[kFields];
+        const char* p = text.c_str();
+        for (int i = 0; i < kFields; i++) {
+            char* end = nullptr;
+            v[i] = strtod(p, &end);
+            if (end == p || !std::isfinite(v[i]) || (i + 1 < kFields ? *end != ';' : *end != 0)) {
+                return false;
+            }
+            p = end + 1;
+        }
+        if (v[0] != 1) {
+            return false;
+        }
+        State s;
+        s.food = Limit(v[1]);
+        s.fun = Limit(v[2]);
+        s.energy = Limit(v[3]);
+        s.clean = Limit(v[4]);
+        s.love = Limit(v[5]);
+        s.toilet = Limit(v[6]);
+        s.belly = Limit(v[7]);
+        s.misery = Limit(v[8]);
+        s.piles = Whole(v[9], kMaxPiles);
+        s.sick = v[10] != 0;
+        s.sleeping = v[11] != 0;
+        s.xp = Whole(v[12]);
+        s.strength = Whole(v[13]);
+        s.record = Whole(v[14]);
+        s.meals = Whole(v[15]);
+        s.games = Whole(v[16]);
+        s.trainings = Whole(v[17]);
+        s.scene = Whole(v[18], kScenes - 1);
+        s.sound = v[19] != 0;
+        s.born = static_cast<int64_t>(std::clamp(v[20], 0.0, 1e11));
+        s.last = static_cast<int64_t>(std::clamp(v[21], 0.0, 1e11));
+        s_ = s;
+        return true;
+    }
+
+    // For the phone app and the language model. last_text comes from here only, never from
+    // outside, so nothing has to be escaped.
+    std::string Json(int64_t now) const {
+        const Mood m = mood();
+        char b[640];
+        snprintf(b, sizeof(b),
+                 "{\"stimmung\":\"%s\",\"text\":\"%s\",\"satt\":%d,\"spass\":%d,\"energie\":%d,"
+                 "\"sauber\":%d,\"liebe\":%d,\"klo\":%d,\"bauch\":%d,\"haufen\":%d,\"krank\":%s,"
+                 "\"schlaeft\":%s,\"stufe\":%d,\"fortschritt\":%d,\"xp\":%d,\"kraft\":%d,"
+                 "\"rekord\":%d,\"mahlzeiten\":%d,\"spiele\":%d,\"trainings\":%d,\"tage\":%d,"
+                 "\"szene\":%d,\"ton\":%s",
+                 MoodId(m), MoodText(m), Round(s_.food), Round(s_.fun), Round(s_.energy),
+                 Round(s_.clean), Round(s_.love), Round(s_.toilet), Round(s_.belly), s_.piles,
+                 s_.sick ? "true" : "false", s_.sleeping ? "true" : "false", level(), progress(),
+                 s_.xp, s_.strength, s_.record, s_.meals, s_.games, s_.trainings, age_days(now),
+                 s_.scene, s_.sound ? "true" : "false");
+        return b;  // The caller adds its own members and the closing brace
+    }
+
+private:
+    static constexpr int64_t kValidClock = 1700000000;
+
+    static float Limit(double v) { return static_cast<float>(std::clamp(v, 0.0, 100.0)); }
+    static int Whole(double v, int max = 10000000) {
+        return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(max)));
+    }
+    static int Round(float v) { return static_cast<int>(std::lround(v)); }
+
+    static Result Refuse(const char* text) {
+        Result r;
+        r.act = Act::kRefuse;
+        r.text = text;
+        return r;
+    }
+
+    Result Done(Act act, const char* text, int xp) {
+        const int before = level();
+        s_.xp += xp;
+        Result r;
+        r.act = act;
+        r.text = text;
+        r.level_up = level() > before;
+        return r;
+    }
+
+    void Step(float hours, int64_t t, bool away) {
+        const int hour = static_cast<int>((t / 3600) % 24);
+        const bool night = hour >= 22 || hour < 7;
+        if (!s_.sleeping && (s_.energy < 4 || (away && night && s_.energy < 80))) {
+            s_.sleeping = true;
+        }
+        if (s_.sleeping) {
+            s_.energy = Limit(s_.energy + 13 * hours);
+            if (s_.energy >= 98 && !night) {
+                s_.sleeping = false;
+            }
+        }
+        // Slower while it sleeps, and nobody can care for a pet that is switched off
+        const float pace = (s_.sleeping ? 0.35f : 1.0f) * (away ? 0.6f : 1.0f) * hours;
+        // Being away leaves it needy, but not desperate
+        const float floor = away ? 12 : 0;
+        Fall(s_.food, 7 * pace, floor);
+        Fall(s_.fun, 7 * pace, floor);
+        Fall(s_.love, 6 * pace, floor);
+        Fall(s_.clean, (3 + 8 * s_.piles) * pace, floor);
+        if (!s_.sleeping) {
+            Fall(s_.energy, 5 * pace, 0);
+        }
+        s_.belly = Limit(s_.belly - 14 * hours);
+        s_.toilet = Limit(s_.toilet + 9 * pace);
+        if (s_.toilet >= 100 && !s_.sleeping) {
+            if (s_.piles < kMaxPiles) {
+                ++s_.piles;
+            }
+            s_.toilet = 0;
+            s_.clean = Limit(s_.clean - 20);
+        }
+        const bool misery = s_.food < 8 || s_.clean < 12 || s_.piles >= 2 || s_.belly >= 90;
+        s_.misery = Limit(s_.misery + (misery ? 25 : -20) * hours);
+        if (s_.misery >= 75) {
+            s_.sick = true;
+        }
+    }
+
+    static void Fall(float& value, float by, float floor) {
+        if (value > floor) {
+            value = std::max(value - by, floor);
+        }
+    }
+
+    State s_;
+};
+
+#endif  // BOO_PET_H

@@ -61,6 +61,14 @@ public:
         lv_anim_start(&a);
     }
 
+    // Ends a running movement at once, the figure stands still afterwards
+    void Stop() {
+        if (lv_anim_get(this, OnStep) != nullptr) {
+            lv_anim_delete(this, OnStep);
+            Step(kDurationMs);
+        }
+    }
+
     static constexpr int kDurationMs = 5000;
 
 private:
