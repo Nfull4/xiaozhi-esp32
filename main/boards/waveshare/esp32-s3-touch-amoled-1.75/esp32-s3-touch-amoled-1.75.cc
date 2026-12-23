@@ -463,6 +463,18 @@ public:
         ArrangePet();
     }
 
+    // The Wi-Fi symbol is small and at the very top, so everything around it counts, except the
+    // battery beside it
+    bool OnNetworkIcon(int x, int y) {
+        DisplayLockGuard lock(this);
+        if (top_bar_ == nullptr || network_label_ == nullptr || lv_obj_has_flag(top_bar_, LV_OBJ_FLAG_HIDDEN)) {
+            return false;
+        }
+        lv_area_t a;
+        lv_obj_get_coords(network_label_, &a);
+        return x >= a.x1 - 45 && x <= a.x2 + 12 && y <= a.y2 + 26;
+    }
+
     void PetTap(int x, int y) {
         DisplayLockGuard lock(this);
         if (pet_view_ != nullptr) {
@@ -1016,6 +1028,7 @@ private:
     bool offline_test_ = false;
     bool searching_ = false;
     bool pet_opened_ = false;           // By the device, not by hand
+    bool icon_asked_ = false;           // The symbol was tapped, so say how the search ended
     bool network_rests_ = false;        // Pet only: switched off to save power
     int64_t network_until_us_ = 300 * 1000000LL;
     int search_ticks_ = 0;
@@ -1404,24 +1417,25 @@ private:
         }
     }
 
-    // Main task, a swipe in the pet only mode or three taps on the fingerprint sensor
+    // Main task, a tap on the Wi-Fi symbol or three taps on the fingerprint sensor
     void NetworkForApp(bool may_set_up) {
         const int64_t now = esp_timer_get_time();
         if (may_set_up && now < setup_offer_until_us_) {
             setup_offer_until_us_ = 0;
             esp_timer_stop(network_timer_);
             Application::GetInstance().LeaveOffline();
+            UpdateWakeWord();
             EnterWifiConfigMode();
             return;
         }
         setup_offer_until_us_ = 0;
         network_until_us_ = now + 300 * 1000000LL;
         if (WifiManager::GetInstance().IsConnected()) {
-            display_->PetSay("WLAN ist an. Einstellungen gehen jetzt in der App.", 3500);
-            display_->ShowNotification("WLAN ist an", 2500);
+            display_->ShowNotification("WLAN ist an", 3000);
             return;
         }
-        display_->PetSay("Ich schalte kurz das WLAN ein …", 3500);
+        display_->ShowNotification("Ich suche WLAN …", 8000);
+        icon_asked_ = true;
         network_rests_ = false;
         StartSearch();
         esp_timer_stop(network_timer_);
@@ -1446,6 +1460,7 @@ private:
             return;
         }
         asked_until_us_ = now + 20 * 1000000LL;
+        icon_asked_ = false;
         display_->SetChatMessage("system", "Ich suche ein Netz …");
         esp_timer_stop(network_timer_);
         esp_timer_start_once(network_timer_, 20 * 1000000ULL);
@@ -1455,13 +1470,22 @@ private:
     // Main task, 20 s after the question and again a minute later
     void NetworkAnswer() {
         const bool offline = Application::GetInstance().IsOffline();
-        if (use_mode_ == BooRemote::kPetOnly) {
+        if (icon_asked_) {
             if (setup_offer_until_us_ != 0) {
                 setup_offer_until_us_ = 0;
+                icon_asked_ = false;
+                if (!display_->PetVisible()) {
+                    display_->SetChatMessage("system", "");
+                }
             } else if (WifiManager::GetInstance().IsConnected()) {
-                display_->PetSay("Verbunden. Die App geht jetzt.", 3500);
+                icon_asked_ = false;
+                display_->ShowNotification("WLAN ist verbunden", 3500);
             } else {
-                display_->PetSay("Kein Netz gefunden. Noch einmal wischen: WLAN einrichten", 6000);
+                if (display_->PetVisible()) {
+                    display_->PetSay("Kein WLAN gefunden. Noch einmal aufs Zeichen: einrichten", 6000);
+                } else {
+                    display_->SetChatMessage("system", "Kein WLAN gefunden. Noch einmal tippen: einrichten");
+                }
                 setup_offer_until_us_ = esp_timer_get_time() + 40 * 1000000LL;
                 esp_timer_start_once(network_timer_, 40 * 1000000ULL);
             }
@@ -1504,6 +1528,10 @@ private:
         setup_offer_until_us_ = 0;
         asked_until_us_ = 0;
         searching_ = false;
+        if (icon_asked_) {
+            icon_asked_ = false;
+            display_->ShowNotification("WLAN ist verbunden", 3500);
+        }
         offline_seconds_ = static_cast<int>((esp_timer_get_time() - offline_since_us_) / 1000000);
         offline_pet_ms_ = display_->pet_average_ms();
         offline_pet_ = display_->PetVisible();
@@ -1980,12 +2008,20 @@ private:
         last_touch_x_ = start_x;
         last_touch_y_ = start_y;
         last_touch_dx_ = dx;
+        if (!swipe && app.GetDeviceState() == kDeviceStateIdle && display_->OnNetworkIcon(start_x, start_y)) {
+            app.Schedule([this]() {
+                pet_opened_ = false;
+                power_save_timer_->WakeUp();
+                NetworkForApp(true);
+            });
+            return;
+        }
         if (display_->PetVisible()) {
             app.Schedule([this, swipe, start_x, start_y]() {
                 pet_opened_ = false;
                 power_save_timer_->WakeUp();
                 if (swipe && use_mode_ == BooRemote::kPetOnly) {
-                    NetworkForApp(true);
+                    display_->PetSay("Fürs WLAN tippe oben auf das WLAN-Zeichen.", 3500);
                     return;
                 }
                 swipe ? display_->ShowPet(false) : display_->PetTap(start_x, start_y);
