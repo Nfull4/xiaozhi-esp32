@@ -1329,6 +1329,11 @@ private:
     // Main task
     void OnBootButton() {
         auto& app = Application::GetInstance();
+        if (display_->PickerVisible()) {
+            power_save_timer_->WakeUp();
+            display_->PickerTouch(true, true, 0, 0);  // The next figure
+            return;
+        }
         if (boot_mode_ == kBootTalk) {
             SetScreen(true);
             if (use_mode_ == BooRemote::kPetOnly) {
@@ -1731,14 +1736,20 @@ private:
             app.Schedule([this]() { OnBootButton(); });
         });
 
-#if CONFIG_USE_DEVICE_AEC
         boot_button_.OnDoubleClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateIdle) {
-                app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
+            const auto state = Application::GetInstance().GetDeviceState();
+            if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring || state == kDeviceStateUpgrading) {
+                return;
             }
+            Application::GetInstance().Schedule([this]() {
+                SetScreen(true);
+                if (display_->PickerVisible()) {
+                    display_->ClosePicker();
+                } else {
+                    PickFigure();
+                }
+            });
         });
-#endif
     }
 
     void InitializeDisplay() {
@@ -2044,10 +2055,6 @@ private:
         // Where the finger came down and where it was last
         int start_x = 0;
         int start_y = 0;
-        // A long press in one place chooses another figure
-        constexpr int64_t kHintMs = 1800, kHoldMs = 5000;
-        int64_t start_ms = 0;
-        int hold = 0;  // 0 nothing yet, 1 told about it, 2 opened, -1 the finger moved
         int x = 0;
         int y = 0;
         while (true) {
@@ -2062,19 +2069,7 @@ private:
                         pressed = true;
                         start_x = x;
                         start_y = y;
-                        start_ms = now_ms;
-                        hold = 0;
                         ++touch_taps_;
-                    } else if (hold == 0 && std::abs(x - start_x) + std::abs(y - start_y) > 50) {
-                        hold = -1;
-                    } else if (hold == 0 && now_ms - start_ms > kHintMs) {
-                        hold = MayPickFigure() ? 1 : -1;
-                        if (hold == 1) {
-                            display_->ShowNotification("Weiter drücken: Figur wechseln", 3400);
-                        }
-                    } else if (hold == 1 && now_ms - start_ms > kHoldMs) {
-                        hold = 2;
-                        Application::GetInstance().Schedule([this]() { PickFigure(); });
                     }
                     break;
                 case TouchRead::kNoTouch:
@@ -2091,14 +2086,12 @@ private:
             }
             if (pressed && now_ms - last_touch_ms > kReleaseMs) {
                 pressed = false;
-                if (hold <= 0) {
-                    OnTouched(start_x, start_y, x, y);
-                }
+                OnTouched(start_x, start_y, x, y);
             }
         }
     }
 
-    // Touch task
+    // Choosing another figure, opened with two clicks on the BOOT button
     bool MayPickFigure() {
         return !screen_off_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle && display_->MayPick();
     }
@@ -2448,7 +2441,7 @@ private:
     }
 
 public:
-    WaveshareEsp32s3TouchAMOLED1inch75() : boot_button_(BOOT_BUTTON_GPIO) {
+    WaveshareEsp32s3TouchAMOLED1inch75() : boot_button_(BOOT_BUTTON_GPIO, false, 0, 350) {
         use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
         InitializePowerSaveTimer();
         InitializeCodecI2c();
