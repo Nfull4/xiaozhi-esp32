@@ -178,6 +178,7 @@ private:
     bool pet_face_ = false;    // SetEmotion comes from the pet itself
     bool pet_paused_ = false;  // The screen is off
     std::atomic<bool> pet_training_{false};
+    int pet_left_figure_ = -1;  // Was shown before and is not saved yet
     bool pet_remind_ = true;   // Thought bubble on the normal screen
     std::string emotion_ = "neutral";  // What the normal screen wants to show
     std::string pet_text_;
@@ -544,31 +545,52 @@ public:
         return pet_text_;
     }
 
-    void ChangePet(int scene, int sound, int remind, bool restart, int wear) {
+    void ChangePet(const BooRemote::PetCommand& command) {
         DisplayLockGuard lock(this);
-        if (wear >= 0 && pet_.ToggleWear(wear) && pet_view_ != nullptr) {
+        if (command.wear >= 0 && pet_.ToggleWear(command.wear) && pet_view_ != nullptr) {
             pet_view_->GearChanged();
         }
-        if (restart) {
+        if (command.restart) {
             pet_.Restart(PetNow());
             pet_text_ = "Hallo, da bin ich!";
             if (pet_view_ != nullptr) {
                 pet_view_->GearChanged();
             }
         }
-        if (scene >= 0) {
-            pet_.SetScene(scene);
+        if (command.scene >= 0) {
+            pet_.SetScene(command.scene);
         }
-        if (sound >= 0) {
-            pet_.SetSound(sound != 0);
+        if (command.sound >= 0) {
+            pet_.SetSound(command.sound != 0);
         }
-        if (remind >= 0) {
-            pet_remind_ = remind != 0;
+        if (command.remind >= 0) {
+            pet_remind_ = command.remind != 0;
+        }
+        if (command.bars >= 0 && pet_view_ != nullptr) {
+            pet_view_->SetBars(command.bars != 0);
+            ShowTopBar();
         }
         if (pet_view_ != nullptr) {
             pet_view_->SceneryChanged();
         }
         pet_dirty_ = true;
+    }
+
+    // Main task: another figure with its own level and things. Saved at once, because it comes
+    // together with the restart that loads its pictures.
+    void SetPetFigure(const std::string& id) {
+        {
+            DisplayLockGuard lock(this);
+            const int before = pet_.figure();
+            if (pet_view_ == nullptr || !pet_.SetFigure(BooPet::FigureIndex(id))) {
+                return;
+            }
+            ESP_LOGI(TAG, "Pet figure %s, level %d", id.c_str(), pet_.level());
+            pet_left_figure_ = before;
+            pet_view_->GearChanged();
+            pet_view_->SceneryChanged();
+        }
+        SavePet();
     }
 
     std::string PetJson() {
@@ -577,29 +599,43 @@ public:
         std::string json = pet_.Json(PetNow());
         json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
                 ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
+                ",\"leiste\":" + (pet_view_ == nullptr || pet_view_->bars() ? "true" : "false") +
                 ",\"takt_ms\":" + std::to_string(static_cast<int>(pet_average_ms_)) + ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
         return json;
     }
 
     // Main task only, writes to the settings memory
     void SavePet() {
-        std::string state;
-        bool remind = true;
+        std::string state, left;
+        bool remind = true, bars = true;
+        int figure = -1, left_figure = -1;
         {
             DisplayLockGuard lock(this);
-            if (pet_view_ == nullptr || pet_.state().last == 0) {
+            if (pet_view_ == nullptr || (pet_.state().last == 0 && pet_.figure() < 0)) {
                 return;
             }
             state = pet_.Save();
+            figure = pet_.figure();
+            bars = pet_view_->bars();
+            left_figure = pet_left_figure_;
+            pet_left_figure_ = -1;
+            if (left_figure >= 0) {
+                left = pet_.SaveFigure(left_figure);
+            }
             remind = pet_remind_;
             pet_dirty_ = false;
             pet_saved_us_ = esp_timer_get_time();
         }
         Settings settings("pet", true);
+        if (left_figure >= 0) {  // First, so that nothing is lost if the power fails now
+            settings.SetString("fig" + std::to_string(left_figure), left);
+        }
         const size_t things = std::min(state.find('|'), state.size());
         settings.SetString("state", state.substr(0, things));
         settings.SetString("things", state.substr(things));
+        settings.SetInt("figure", figure);
         settings.SetInt("remind", remind ? 1 : 0);
+        settings.SetInt("bars", bars ? 1 : 0);
     }
 
     void PlayGesture(BooGesture::Kind kind) {
@@ -687,6 +723,7 @@ private:
     static constexpr int kPetFastMs = 60;
 
     void CreatePet() {
+        bool bars = true;
         {
             Settings settings("pet", false);
             // The things have their own key, so that an older version still understands the rest
@@ -694,7 +731,12 @@ private:
             if (!state.empty() && !pet_.Load(state)) {
                 ESP_LOGW(TAG, "The pet's state is damaged, starting anew");
             }
+            for (int i = 0; i < BooPet::kFigures; i++) {
+                pet_.LoadFigure(i, settings.GetString("fig" + std::to_string(i)));
+            }
+            pet_.KnowFigure(settings.GetInt("figure", -1));
             pet_remind_ = settings.GetInt("remind", 1) != 0;
+            bars = settings.GetInt("bars", 1) != 0;
         }
         pet_.Seed(esp_random());
         use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
@@ -712,6 +754,10 @@ private:
             });
         };
         callbacks.changed = [this]() { pet_dirty_ = true; };
+        callbacks.bars = [this]() {
+            pet_dirty_ = true;
+            ShowTopBar();
+        };
         callbacks.face = [this](const char* face) {
             pet_face_ = true;
             SetEmotion(face);
@@ -719,6 +765,7 @@ private:
         };
         pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
         pet_view_->Create(lv_screen_active(), emoji_box_, emoji_image_);
+        pet_view_->SetBars(bars);
         if (use_mode_ == BooRemote::kPetOnly) {
             pet_view_->SetActive(true);
             pet_view_->Suspend(true);  // Comes as soon as the start is over
@@ -730,9 +777,18 @@ private:
             kPetSlowMs, this);
     }
 
+    // Battery and Wi-Fi disappear together with the pet's own bars, on its screen only
+    void ShowTopBar() {
+        if (top_bar_ != nullptr) {
+            pet_view_->visible() && !pet_view_->bars() ? lv_obj_add_flag(top_bar_, LV_OBJ_FLAG_HIDDEN)
+                                                       : lv_obj_remove_flag(top_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     // The status line belongs to the normal screen
     void ArrangePet() {
         const bool visible = pet_view_->visible();
+        ShowTopBar();
         if (status_bar_ != nullptr) {
             visible ? lv_obj_add_flag(status_bar_, LV_OBJ_FLAG_HIDDEN)
                     : lv_obj_remove_flag(status_bar_, LV_OBJ_FLAG_HIDDEN);
@@ -2152,9 +2208,12 @@ private:
 
     // Main task, from the phone app
     void ChangePet(const BooRemote::PetCommand& command) {
+        if (!command.figure.empty()) {
+            display_->SetPetFigure(command.figure);
+        }
         if (command.scene >= 0 || command.sound >= 0 || command.remind >= 0 || command.restart ||
-            command.wear >= 0) {
-            display_->ChangePet(command.scene, command.sound, command.remind, command.restart, command.wear);
+            command.wear >= 0 || command.bars >= 0) {
+            display_->ChangePet(command);
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
         if (command.show >= 0) {
@@ -2214,7 +2273,7 @@ public:
     // In small steps: one long expression would need more stack than the web server has to spare
     std::string StatusJson() {
         std::string json = "\"pet\":";
-        json.reserve(1600);
+        json.reserve(1800);
         json += display_->PetJson();
         json += ",\"finger\":";
         json += BooFinger::GetStatusJson();

@@ -28,6 +28,8 @@ struct PetCommand {
     int sound = -1;
     int remind = -1;
     int wear = -1;  // Puts this thing on or takes it off
+    int bars = -1;          // Needs and level around the edge
+    std::string figure;     // Which one is shown, each has its own level and things
     bool restart = false;
 };
 void Start(std::function<void()> wake_up,

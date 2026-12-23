@@ -22,6 +22,7 @@ public:
         std::function<void(Sound)> sound;
         std::function<void()> changed;             // The state should be saved soon
         std::function<void(const char*)> face;     // For figures with several faces
+        std::function<void()> bars;                // The bars were shown or hidden
     };
 
     BooPetView(BooPet& pet, Callbacks callbacks) : pet_(pet), cb_(std::move(callbacks)) {}
@@ -104,6 +105,9 @@ public:
         if (scene_ != Scene::kNone) {
             return;  // Let the little scene play
         }
+        const uint32_t now = lv_tick_get();
+        const bool twice = tapped_ && now - tap_ms_ < 550 && std::hypot(x - tap_x_, y - tap_y_) < 90;
+        tapped_ = false;
         const int button = ButtonAt(x, y);
         if (button >= 0) {
             Press(button);
@@ -113,6 +117,17 @@ public:
             OpenMenu(Menu::kMain);
             return;
         }
+        if (twice) {
+            SetBars(!bars_);
+            Toast(bars_ ? "Leiste ist wieder da." : "Leiste aus. Zweimal tippen holt sie zurück.", 2400);
+            Play(Sound::kTap);
+            if (cb_.bars) cb_.bars();
+            return;
+        }
+        tapped_ = true;
+        tap_ms_ = now;
+        tap_x_ = x;
+        tap_y_ = y;
         if (pet_.state().piles > 0 && y > 300 && y < 372 && x > 60 && x < 200) {
             Do(pet_.Wash());
             return;
@@ -121,6 +136,15 @@ public:
             touch_x_ = x;
             touch_y_ = y;
             Do(pet_.Stroke());
+        }
+    }
+
+    // The needs and the level around the edge, a double tap hides them
+    bool bars() const { return bars_; }
+    void SetBars(bool on) {
+        bars_ = on;
+        if (root_ != nullptr) {
+            ShowBars(scene_ != Scene::kStars && scene_ != Scene::kTraining);
         }
     }
 
@@ -194,6 +218,9 @@ public:
                 }
                 Play(Sound::kHappy);
                 break;
+            case BooPet::Act::kDiscover:
+                hop_ms_ = 500;
+                break;
             case BooPet::Act::kWakeUp:
                 Burst(BooPetIcons::kSonne, 3);
                 Play(Sound::kHappy);
@@ -252,6 +279,10 @@ public:
         if (refresh_ms_ >= 1000) {
             refresh_ms_ = 0;
             Refresh();
+            if (scene_ == Scene::kNone && menu_ == Menu::kMain && idle_ms_ > 4000 && toast_ms_ <= 0 &&
+                pet_.MayDiscover()) {
+                Do(pet_.Discover());
+            }
         }
         if (menu_ != Menu::kMain && idle_ms_ > 8000) {
             OpenMenu(Menu::kMain);
@@ -429,6 +460,34 @@ private:
             Place(meter_icon_[i], 233 + 203 * std::cos(mid), 233 + 203 * std::sin(mid));
         }
 
+        // The level at the top: a thin line that fills until the next one, and its number
+        lv_obj_t* window = lv_obj_create(root_);
+        lv_obj_remove_style_all(window);
+        lv_obj_remove_flag(window, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(window, 148, 0);
+        lv_obj_set_size(window, 170, 34);
+        level_ = lv_arc_create(window);
+        lv_obj_remove_style_all(level_);
+        lv_obj_set_size(level_, 458, 458);
+        lv_obj_set_pos(level_, 4 - 148, 4);
+        lv_arc_set_bg_angles(level_, 251, 289);
+        lv_arc_set_range(level_, 0, 100);
+        for (int part : {static_cast<int>(LV_PART_MAIN), static_cast<int>(LV_PART_INDICATOR)}) {
+            lv_obj_set_style_arc_width(level_, 7, part);
+            lv_obj_set_style_arc_rounded(level_, true, part);
+            lv_obj_set_style_arc_opa(level_, LV_OPA_COVER, part);
+        }
+        lv_obj_set_style_arc_color(level_, lv_color_hex(0x232E3A), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(level_, lv_color_hex(0xE8B45A), LV_PART_INDICATOR);
+        level_badge_ = Circle(root_, 32, 0x3A2A10);
+        lv_obj_set_style_border_width(level_badge_, 2, 0);
+        lv_obj_set_style_border_color(level_badge_, lv_color_hex(0xE8B45A), 0);
+        lv_obj_set_pos(level_badge_, 137, 29);
+        level_number_ = lv_label_create(level_badge_);
+        lv_obj_set_style_text_color(level_number_, lv_color_hex(0xFFE2A0), 0);
+        lv_label_set_text(level_number_, "1");
+        lv_obj_center(level_number_);
+
         for (int i = 0; i < BooPet::kMaxPiles; i++) {
             pile_[i] = Icon(root_, BooPetIcons::kHaufen, 170 + 20 * (i % 2));
             Place(pile_[i], 104 + 40 * i, 326 + 8 * (i % 2));
@@ -558,6 +617,13 @@ private:
             }
             lv_obj_set_style_arc_color(meter_[i], lv_color_hex(v < 25 ? 0xFF4040 : meter_color_[i]),
                                        LV_PART_INDICATOR);
+        }
+        if (lv_arc_get_value(level_) != pet_.progress()) {
+            lv_arc_set_value(level_, pet_.progress());
+        }
+        if (shown_level_ != pet_.level()) {
+            shown_level_ = pet_.level();
+            lv_label_set_text_fmt(level_number_, "%d", shown_level_);
         }
         for (int i = 0; i < BooPet::kMaxPiles; i++) {
             Hide(pile_[i], i >= s.piles || scene_ == Scene::kStars || scene_ == Scene::kTraining);
@@ -697,7 +763,7 @@ private:
             if (i == 0) return OpenMenu(Menu::kMain);
             const int slot = i - 1;
             if (pet_.FirstOwned(slot) < 0) {
-                return Toast("Hier fehlt noch etwas. Füttern und Waschen bringt Funde!", 3200);
+                return Toast("Hier fehlt noch etwas. Pflegen und Spielen bringt Funde!", 3200);
             }
             pet_.NextWorn(slot);
             const int item = pet_.state().worn[slot];
@@ -749,10 +815,7 @@ private:
         lv_image_set_rotation(prop_, 0);
         const bool timed = scene == Scene::kStars || scene == Scene::kTraining;
         Hide(count_, !timed);
-        for (int i = 0; i < kMeters; i++) {
-            Hide(meter_[i], timed);
-            Hide(meter_icon_[i], timed);
-        }
+        ShowBars(!timed);
     }
 
     // The dots go out clockwise from the top
@@ -767,15 +830,22 @@ private:
         }
     }
 
+    void ShowBars(bool allowed) {
+        const bool hide = !allowed || !bars_;
+        for (int i = 0; i < kMeters; i++) {
+            Hide(meter_[i], hide);
+            Hide(meter_icon_[i], hide);
+        }
+        Hide(level_, hide);
+        Hide(level_badge_, hide);
+    }
+
     void Finish() {
         scene_ = Scene::kNone;
         scene_x_ = 0;
         Hide(prop_, true);
         Hide(count_, true);
-        for (int i = 0; i < kMeters; i++) {
-            Hide(meter_[i], false);
-            Hide(meter_icon_[i], false);
-        }
+        ShowBars(true);
         lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
         Hide(found_, true);
         found_picture_.Free();
@@ -1057,7 +1127,8 @@ private:
         }
         if (lv_obj_t* pal = gear_[BooPetItems::kPal]) {
             const double t = t_ / 1000.0;
-            const bool sits = pet_.state().worn[BooPetItems::kPal] == 19;  // The cat does not fly
+            const int item = pet_.state().worn[BooPetItems::kPal];
+            const bool sits = item >= 0 && BooPetItems::kItems[item].sits == BooPetItems::kSitting;
             lv_obj_set_pos(pal, pal_x_ + (sits ? 0 : static_cast<int>(std::lround(7 * std::sin(0.9 * t)))),
                            pal_y_ + (sits ? 24 - static_cast<int>(std::lround(3 * std::fabs(std::sin(1.6 * t))))
                                           : static_cast<int>(std::lround(8 * std::sin(1.7 * t)))));
@@ -1071,9 +1142,12 @@ private:
         level_up_ = false;
         const int level = pet_.level();
         char text[64];
-        bool unlocked = false;
+        bool unlocked = false, things = false;
+        for (const auto& item : BooPetItems::kItems) things = things || item.level == level;
         for (int i = 0; i < BooPet::kScenes; i++) unlocked = unlocked || BooPet::SceneLevel(i) == level;
-        snprintf(text, sizeof(text), unlocked ? "Stufe %d! Neue Umgebung in der App!" : "Stufe %d erreicht!", level);
+        snprintf(text, sizeof(text), unlocked ? "Stufe %d! Neue Umgebung in der App!"
+                                              : things ? "Stufe %d! Jetzt gibt es neue Sachen!"
+                                                       : "Stufe %d erreicht!", level);
         Toast(text, 4200);
         hop_ms_ = 2400;
         Burst(BooPetIcons::kKrone, 1);
@@ -1391,6 +1465,10 @@ private:
     lv_obj_t *pile_[BooPet::kMaxPiles] = {}, *bubble_ = nullptr, *bubble_icon_ = nullptr, *bubble_dot_[2] = {};
     lv_obj_t *prop_ = nullptr, *count_ = nullptr, *toast_ = nullptr;
     lv_obj_t *button_[kButtons] = {}, *button_icon_[kButtons] = {};
+    lv_obj_t *level_ = nullptr, *level_badge_ = nullptr, *level_number_ = nullptr;
+    int shown_level_ = 0, tap_x_ = 0, tap_y_ = 0;
+    uint32_t tap_ms_ = 0;
+    bool bars_ = true, tapped_ = false;
     uint32_t meter_color_[kMeters] = {};
     lv_obj_t* count_dot_[kCountDots] = {};
     int count_shown_ = -1;

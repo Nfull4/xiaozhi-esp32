@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <string>
 
 #include "boo_pet_items.h"
@@ -23,7 +24,8 @@ public:
     };
     enum class Food { kApple, kPasta, kCake, kCarrot };
     enum class Act {
-        kNone, kRefuse, kEat, kToilet, kWash, kMedicine, kStroke, kSleep, kWakeUp, kPlay, kTrain
+        kNone, kRefuse, kEat, kToilet, kWash, kMedicine, kStroke, kSleep, kWakeUp, kPlay, kTrain,
+        kDiscover
     };
     struct Result {
         Act act = Act::kNone;
@@ -34,33 +36,44 @@ public:
         bool ok() const { return act != Act::kNone && act != Act::kRefuse; }
     };
 
+    // Every figure has its own level and its own things, in the order of the phone app
+    static constexpr int kFigures = 10;
+    static constexpr const char* kFigureIds[kFigures] = {"blau",  "rot",  "gruen", "violett", "silber",
+                                                         "augen", "kind", "muse",  "moosi",
+                                                         "rick"};
+    static constexpr int kGifted = 3;  // The violet one has everything from the start
+    struct Own {
+        int xp = 0;
+        uint8_t items[BooPetItems::kCount] = {};  // 0 not found yet, up to kMaxLevel
+        int8_t worn[BooPetItems::kSlots] = {-1, -1, -1, -1, -1};
+        int unlucky = 100;  // Tries without a find, so many that the first one succeeds
+        int search = 1200;  // Seconds awake until it discovers something by itself
+        int level() const { return 1 + static_cast<int>(std::sqrt(xp / 25.0)); }
+    };
+
     // Everything that is kept. Needs run from 0 (bad) to 100 (good), toilet and belly from 0
     // (good) to 100 (bad).
-    struct State {
+    struct State : Own {
         float food = 80, fun = 70, energy = 85, clean = 95, love = 70;
         float toilet = 10, belly = 0, misery = 0;
         int piles = 0;
         bool sick = false, sleeping = false;
-        int xp = 0, strength = 0, record = 0, meals = 0, games = 0, trainings = 0;
+        int strength = 0, record = 0, meals = 0, games = 0, trainings = 0;
         int scene = 0;
         bool sound = true;
         int64_t born = 0, last = 0;
-        uint8_t items[BooPetItems::kCount] = {};  // 0 not found yet, up to kMaxLevel
-        int8_t worn[BooPetItems::kSlots] = {-1, -1, -1, -1, -1};
-        int find_day = 0, finds_today = 0;
-        int unlucky = 100;  // Tries without a find, so many that the first one succeeds
     };
 
     static constexpr int kScenes = 5;
     static constexpr int kMaxPiles = 3;
-    static constexpr int kFindsPerDay = 8;
+    static constexpr int kLongestSearch = 5400;
 
     const State& state() const { return s_; }
     static int SceneLevel(int scene) {
         static constexpr int kLevels[kScenes] = {1, 2, 3, 5, 7};
         return scene >= 0 && scene < kScenes ? kLevels[scene] : 999;
     }
-    int level() const { return 1 + static_cast<int>(std::sqrt(s_.xp / 25.0)); }
+    int level() const { return s_.level(); }
     // Progress to the next level in percent
     int progress() const {
         const int l = level();
@@ -130,6 +143,66 @@ public:
                                                                         : Mood::kContent;
     }
 
+    // ------------------------------------------------------------ figures
+    static int FigureIndex(const std::string& id) {
+        for (int i = 0; i < kFigures; i++) {
+            if (id == kFigureIds[i]) return i;
+        }
+        return -1;
+    }
+    int figure() const { return figure_; }
+    int FigureLevel(int f) const { return f == figure_ ? level() : own_[f].level(); }
+
+    // The needs stay, level and things belong to the figure. Nobody said before which one it is:
+    // then it keeps what there is.
+    bool SetFigure(int figure) {
+        if (figure < 0 || figure >= kFigures || figure == figure_) {
+            return false;
+        }
+        Own& own = s_;
+        if (figure_ >= 0) {
+            own_[figure_] = own;
+            own = own_[figure];
+        } else if (figure == kGifted) {
+            own = Fresh(figure);
+        }
+        figure_ = figure;
+        if (level() < SceneLevel(s_.scene)) {
+            s_.scene = 0;
+        }
+        return true;
+    }
+    // From the settings: what was loaded belongs to this one
+    void KnowFigure(int figure) { figure_ = figure >= 0 && figure < kFigures ? figure : -1; }
+    std::string SaveFigure(int f) const {
+        const Own& own = f == figure_ ? s_ : own_[f];
+        return std::to_string(own.xp) + "|" + SaveOwn(own);
+    }
+    // For those that are not shown, before SetFigure
+    void LoadFigure(int f, const std::string& text) {
+        char* end = nullptr;
+        const long xp = std::strtol(text.c_str(), &end, 10);
+        if (f >= 0 && f < kFigures && end != text.c_str() && *end == '|') {
+            own_[f] = Own();
+            own_[f].xp = Whole(xp);
+            LoadOwn(own_[f], end + 1);
+        }
+    }
+
+    // Awake for long enough and there is something left to find
+    bool MayDiscover() const {
+        if (s_.search > 0 || s_.sleeping || s_.sick) return false;
+        for (int i = 0; i < BooPetItems::kCount; i++) {
+            if (Weight(i) > 0) return true;
+        }
+        return false;
+    }
+    Result Discover() {
+        if (!MayDiscover()) return Result();
+        s_.search = 900 + Random(kLongestSearch - 900);
+        return Done(Act::kDiscover, "Schau mal, was da liegt!", 1, 100);
+    }
+
     // Real chance, set once at the start
     void Seed(uint32_t seed) { seed_ = seed | 1; }
 
@@ -160,13 +233,14 @@ public:
         }
         return -1;
     }
-    // How fast a need falls with what is worn: 8 percent less per level of a thing
+    // How fast a need falls: 8 percent less per level of a thing that is worn for it, and 2
+    // percent less for every level of the figure
     float Help(int need) const {
         int levels = 0;
         for (const int item : s_.worn) {
             if (Owns(item) && BooPetItems::kItems[item].need == need) levels += s_.items[item];
         }
-        return std::max(0.5f, 1.0f - 0.08f * levels);
+        return std::max(0.5f, 1.0f - 0.08f * levels - 0.02f * std::min(level() - 1, 10));
     }
 
     // Something needs a hand now
@@ -375,6 +449,7 @@ public:
     void Restart(int64_t now) {
         const bool sound = s_.sound;
         s_ = State();
+        static_cast<Own&>(s_) = Fresh(figure_);
         s_.sound = sound;
         Advance(now);
     }
@@ -388,15 +463,7 @@ public:
                  s_.piles, s_.sick, s_.sleeping, s_.xp, s_.strength, s_.record, s_.meals, s_.games,
                  s_.trainings, s_.scene, s_.sound, static_cast<long long>(s_.born),
                  static_cast<long long>(s_.last));
-        // Then the things: levels, what is worn (a letter each), tries without a find
-        std::string text = b;
-        text += '|';
-        for (const int level : s_.items) text += static_cast<char>('0' + level);
-        text += '|';
-        for (const int item : s_.worn) text += item < 0 ? '-' : static_cast<char>('A' + item);
-        text += '|';
-        text += std::to_string(s_.unlucky) + "|" + std::to_string(s_.find_day) + "|" + std::to_string(s_.finds_today);
-        return text;
+        return std::string(b) + "|" + SaveOwn(s_);
     }
 
     bool Load(const std::string& text) {
@@ -436,7 +503,7 @@ public:
         s.sound = v[19] != 0;
         s.born = static_cast<int64_t>(std::clamp(v[20], 0.0, 1e11));
         s.last = static_cast<int64_t>(std::clamp(v[21], 0.0, 1e11));
-        LoadItems(s, p);
+        LoadOwn(s, p);
         s_ = s;
         return true;
     }
@@ -468,7 +535,11 @@ public:
                 names += (names.empty() ? "" : ", ") + std::string(BooPetItems::kItems[s_.worn[i]].name);
             }
         }
-        json += "],\"traegt\":\"" + names + "\"";
+        json += "],\"traegt\":\"" + names + "\",\"figur\":" + std::to_string(figure_) + ",\"figuren\":[";
+        for (int i = 0; i < kFigures; i++) {
+            json += (i > 0 ? "," : "") + std::to_string(FigureLevel(i));
+        }
+        json += "]";
         return json;  // The caller adds its own members and the closing brace
     }
 
@@ -487,7 +558,27 @@ private:
         return r;
     }
 
-    static void LoadItems(State& s, const char* p) {
+    static Own Fresh(int figure) {
+        Own own;
+        if (figure == kGifted) {
+            own.xp = 4900;  // Level 15, further than any thing or scene needs
+            for (auto& item : own.items) item = BooPetItems::kMaxLevel;
+            constexpr int8_t kWorn[] = {24, 31, 37, 39, 48};  // Wizard's hat, star glasses, gold chain, wand, dragon
+            std::copy(std::begin(kWorn), std::end(kWorn), own.worn);
+        }
+        return own;
+    }
+
+    // Levels of the things, what is worn (a letter each), tries without a find, seconds to search
+    static std::string SaveOwn(const Own& own) {
+        std::string text;
+        for (const int level : own.items) text += static_cast<char>('0' + level);
+        text += '|';
+        for (const int item : own.worn) text += item < 0 ? '-' : static_cast<char>('A' + item);
+        return text + "|" + std::to_string(own.unlucky) + "|" + std::to_string(own.search);
+    }
+
+    static void LoadOwn(Own& s, const char* p) {
         int i = 0;
         for (; *p != 0 && *p != '|'; p++, i++) {
             if (i < BooPetItems::kCount && *p >= '0' && *p <= '0' + BooPetItems::kMaxLevel) {
@@ -503,13 +594,14 @@ private:
                 s.worn[i] = static_cast<int8_t>(item);
             }
         }
-        int* const rest[] = {&s.unlucky, &s.find_day, &s.finds_today};
-        for (int* value : rest) {
+        s.search = kLongestSearch;
+        for (int* value : {&s.unlucky, &s.search}) {
             if (*p != '|') return;
             char* end = nullptr;
             *value = static_cast<int>(std::clamp(std::strtol(p + 1, &end, 10), 0L, 1000000L));
             p = end;
         }
+        s.search = std::min(s.search, kLongestSearch);
     }
 
     int Random(int count) {
@@ -517,39 +609,29 @@ private:
         return static_cast<int>((seed_ >> 12) % static_cast<uint32_t>(count));
     }
 
+    // New things more often than better ones
+    int Weight(int item) const {
+        if (BooPetItems::kItems[item].level > level() || s_.items[item] >= BooPetItems::kMaxLevel) return 0;
+        return s_.items[item] == 0 ? 5 : 2;
+    }
+
     // chance in percent. After four tries without luck the fifth one always succeeds.
     void Find(Result& r, int chance) {
         if (chance <= 0) {
-            return;
-        }
-        // Enough for a day, otherwise everything would be found in an hour. Presents for a new
-        // level always come.
-        const int day = static_cast<int>(s_.last / 86400);
-        if (day != s_.find_day) {
-            s_.find_day = day;
-            s_.finds_today = 0;
-        }
-        if (chance < 100 && s_.finds_today >= kFindsPerDay) {
             return;
         }
         if (s_.unlucky < 4 && Random(100) >= chance) {
             ++s_.unlucky;
             return;
         }
-        // New things more often than better ones
         int sum = 0;
-        const auto weight = [this](int i) {
-            if (BooPetItems::kItems[i].level > level() || s_.items[i] >= BooPetItems::kMaxLevel) return 0;
-            return s_.items[i] == 0 ? 5 : 2;
-        };
-        for (int i = 0; i < BooPetItems::kCount; i++) sum += weight(i);
+        for (int i = 0; i < BooPetItems::kCount; i++) sum += Weight(i);
         if (sum == 0) {
             return;  // Has everything there is at this level
         }
         int pick = Random(sum), item = 0;
-        while ((pick -= weight(item)) >= 0) ++item;
+        while ((pick -= Weight(item)) >= 0) ++item;
         s_.unlucky = 0;
-        ++s_.finds_today;
         ++s_.items[item];
         r.found = item;
         r.found_text = s_.items[item] == 1
@@ -585,6 +667,9 @@ private:
                 s_.sleeping = false;
             }
         }
+        if (!s_.sleeping && !s_.sick) {
+            s_.search = std::max(0, s_.search - static_cast<int>(std::lround(hours * 3600)));
+        }
         // Slower while it sleeps, and nobody can care for a pet that is switched off
         const float pace = (s_.sleeping ? 0.35f : 1.0f) * (away ? 0.6f : 1.0f) * hours;
         // Being away leaves it needy, but not desperate
@@ -619,6 +704,8 @@ private:
     }
 
     State s_;
+    Own own_[kFigures] = {Fresh(0), Fresh(1), Fresh(2), Fresh(3), Fresh(4), Fresh(5), Fresh(6), Fresh(7), Fresh(8), Fresh(9)};
+    int figure_ = -1;  // Not known yet
     uint32_t seed_ = 20261222;
     float slept_from_ = 100;
 };

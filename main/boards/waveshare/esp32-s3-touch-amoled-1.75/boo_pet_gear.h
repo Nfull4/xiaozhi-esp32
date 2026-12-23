@@ -15,7 +15,7 @@
 namespace BooPetGear {
 struct Drawing {
     const uint8_t* colors;  // 256 times red, green, blue, opacity
-    const uint8_t* pixels;
+    const uint8_t* pixels;  // Packed, see Unpack
     uint8_t left, top, width, height;  // Of the drawn part in a square of 128
 };
 constexpr int kDrawingCount = BooPetItems::kCount;
@@ -36,6 +36,7 @@ inline const Body& BodyFor(int width) {
     static constexpr Body kBodies[] = {
         {190, 336, 94, 14, 98, 78, 73, 84, 50, 108, 132, 106, 172, 78, 62, 186, 92, -8},
         {181, 336, 101, 14, 132, 112, 98, 106, 44, 98, 170, 98, 207, 100, 132, 222, 84, 0},
+        {252, 336, 113, 10, 104, 98, 118, 87, 36, 124, 161, 122, 236, 150, 186, 250, 84, -5},
         {275, 312, 148, 46, 138, 118, 148, 120, 64, 148, 180, 148, 226, 128, 224, 214, 92, 0},
         {299, 336, 170, 12, 130, 84, 171, 85, 58, 160, 140, 153, 196, 142, 240, 236, 96, 12},
         {300, 240, 150, 44, 210, 120, 150, 122, 132, 150, 200, 150, 212, 104, 232, 206, 84, 0}};
@@ -54,27 +55,34 @@ struct Fit {
 };
 
 inline Fit FitOn(const Body& b, int item) {
+    using namespace BooPetItems;
     const float w = b.head_w;
-    switch (item) {
-        case 0: {  // Headphones: the band over the head, the cups on the ears
+    const float glasses = b.eye_d * 128 / 54;
+    switch (kItems[item].sits) {
+        case kOnEars: {  // Headphones: the band over the head, the cups on the ears
             const float h = (b.ear_y - b.head_top + 6) * 128 / 76;
             return {b.head_x, b.head_top - 6 + h * 52 / 128, w * 1.2f, h, b.tilt};
         }
-        case 1: return {b.head_x, b.head_top + 0.12f * w, w * 1.12f, w * 1.0f, b.tilt};
-        case 2: return {b.head_x, b.head_top - 0.10f * w, w * 0.72f, w * 0.72f, b.tilt + 6};
-        case 3: return {(b.head_x + b.eye_x) / 2, b.eye_y - 0.10f * w, w * 1.38f, w * 1.38f, b.tilt / 2};
-        case 4: return {b.head_x, b.head_top + 0.02f * w, w * 0.8f, w * 0.7f, b.tilt};
-        case 5: case 6: case 7: {
-            const float s = b.eye_d * 128 / 54;
-            return {b.eye_x, b.eye_y - (item == 7 ? 0.01f : 0) * s, s, s, b.tilt};
-        }
-        case 8: return {b.neck_x, b.neck_y + 0.18f * b.chest_w, b.chest_w * 1.1f, b.chest_w * 1.0f, 0};
-        case 9: return {b.neck_x, b.neck_y + 0.02f * b.chest_w, b.chest_w * 0.6f, b.chest_w * 0.6f, 0};
-        case 10: return {b.chest_x, b.chest_y - 0.02f * b.chest_w, b.chest_w * 0.7f, b.chest_w * 0.7f, 0};
-        case 11: case 12:
-            return {b.chest_x, b.chest_y, b.chest_w * 1.36f, b.chest_w * 1.3f, 0};
-        case 13: case 14: case 15: case 16: case 17:
-            return {b.hand_x, b.hand_y, b.hand_w, b.hand_w, 0};
+        case kCap: return {b.head_x, b.head_top + 0.12f * w, w * 1.12f, w * 1.0f, b.tilt};
+        case kParty: return {b.head_x, b.head_top - 0.10f * w, w * 0.72f, w * 0.72f, b.tilt + 6};
+        case kHelmet: return {(b.head_x + b.eye_x) / 2, b.eye_y - 0.10f * w, w * 1.38f, w * 1.38f, b.tilt / 2};
+        case kCrown: return {b.head_x, b.head_top + 0.02f * w, w * 0.8f, w * 0.7f, b.tilt};
+        case kHat: return {b.head_x, b.head_top - 0.07f * w, w * 0.92f, w * 0.68f, b.tilt};
+        case kBrim: return {b.head_x, b.head_top - 0.02f * w, w * 1.3f, w * 1.0f, b.tilt};
+        case kWreath: return {b.head_x, b.head_top - 0.02f * w, w * 1.0f, w * 0.8f, b.tilt};
+        case kHalo: return {b.head_x, b.head_top - 0.12f * w, w * 0.85f, w * 0.8f, b.tilt};
+        case kGlasses: return {b.eye_x, b.eye_y, glasses, glasses, b.tilt};
+        case kDiving: return {b.eye_x, b.eye_y - 0.01f * glasses, glasses, glasses, b.tilt};
+        case kNose: return {b.eye_x, b.eye_y + 0.42f * b.eye_d, b.eye_d * 0.6f, b.eye_d * 0.6f, 0};
+        case kBeard: return {b.eye_x, b.eye_y + 0.62f * b.eye_d, b.eye_d * 1.25f, b.eye_d * 1.1f, b.tilt};
+        case kScarf: return {b.neck_x, b.neck_y + 0.18f * b.chest_w, b.chest_w * 1.1f, b.chest_w * 1.0f, 0};
+        case kBow: return {b.neck_x, b.neck_y + 0.02f * b.chest_w, b.chest_w * 0.6f, b.chest_w * 0.6f, 0};
+        case kChain: return {b.neck_x, b.neck_y + 0.30f * b.chest_w, b.chest_w * 0.85f, b.chest_w * 0.8f, 0};
+        case kMedal: return {b.chest_x, b.chest_y - 0.02f * b.chest_w, b.chest_w * 0.7f, b.chest_w * 0.7f, 0};
+        case kSuit: return {b.chest_x, b.chest_y, b.chest_w * 1.36f, b.chest_w * 1.3f, 0};
+        case kHeld: return {b.hand_x, b.hand_y, b.hand_w, b.hand_w, 0};
+        // The lower end is in the hand
+        case kOverHand: return {b.hand_x, b.hand_y - 0.42f * b.hand_w, b.hand_w * 1.1f, b.hand_w * 1.1f, 0};
         default: return {0, 0, 74, 74, 0};  // Companions stand beside
     }
 }
@@ -92,6 +100,20 @@ public:
     // Middle of the picture relative to the middle of the square, in pixels
     float dx() const { return dx_; }
     float dy() const { return dy_; }
+
+    // 0 to 127: one more than that many pixels follow, from 128: the next one n - 126 times
+    static uint8_t* Unpack(const Drawing& d) {
+        const int size = d.width * d.height;
+        auto* out = static_cast<uint8_t*>(std::malloc(size));
+        const uint8_t* p = d.pixels;
+        for (int i = 0; out != nullptr && i < size;) {
+            const int n = *p++;
+            const int count = std::min(n < 128 ? n + 1 : n - 126, size - i);
+            for (int k = 0; k < count; k++) out[i++] = n < 128 ? *p++ : *p;
+            if (n >= 128) ++p;
+        }
+        return out;
+    }
 
     bool Render(int item, float width, float height, float tilt) {
         Free();
@@ -112,7 +134,10 @@ public:
         const int left = static_cast<int>(std::floor(x0)), top = static_cast<int>(std::floor(y0));
         const int w = static_cast<int>(std::ceil(x1)) - left, h = static_cast<int>(std::ceil(y1)) - top;
         data_ = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(w) * h * 3));
-        if (data_ == nullptr) {
+        uint8_t* const pixels = data_ != nullptr ? Unpack(d) : nullptr;
+        if (pixels == nullptr) {
+            std::free(data_);
+            data_ = nullptr;
             return false;
         }
         auto* color = reinterpret_cast<uint16_t*>(data_);
@@ -129,7 +154,7 @@ public:
                     if (u < 0 || v < 0 || u >= d.width || v >= d.height) {
                         continue;
                     }
-                    const uint8_t* p = d.colors + 4 * d.pixels[v * d.width + u];
+                    const uint8_t* p = d.colors + 4 * pixels[v * d.width + u];
                     r += p[0] * p[3], g += p[1] * p[3], b += p[2] * p[3], a += p[3];
                 }
                 const int i = y * w + x;
@@ -137,6 +162,7 @@ public:
                 opa[i] = static_cast<uint8_t>(a / (n * n));
             }
         }
+        std::free(pixels);
         dsc_ = {};
         dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
         dsc_.header.cf = LV_COLOR_FORMAT_RGB565A8;

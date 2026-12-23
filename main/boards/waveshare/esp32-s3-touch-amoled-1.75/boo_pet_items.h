@@ -4,38 +4,74 @@
 
 namespace BooPetItems {
 enum Slot { kHead, kFace, kBody, kHand, kPal, kSlots };
+// How a thing sits on the figure, the companions are the last two
+enum Sits {
+    kOnEars, kCap, kParty, kHelmet, kCrown, kHat, kBrim, kWreath, kHalo, kGlasses, kDiving, kBeard, kNose, kScarf,
+    kBow, kChain, kMedal, kSuit, kHeld, kOverHand, kFlying, kSitting
+};
 enum Need { kFood, kFun, kEnergy, kClean, kLove };
 struct Item {
     const char* name;
     int slot;
     int level;  // Can be found from this level on
     int need;   // Falls more slowly while the thing is worn
+    int sits;
 };
-constexpr int kCount = 22;
+constexpr int kCount = 52;
 constexpr int kMaxLevel = 3;
 constexpr Item kItems[kCount] = {
-    {"Kopfhörer", 0, 1, 1},
-    {"Kappe", 0, 1, 2},
-    {"Partyhut", 0, 1, 1},
-    {"Ritterhelm", 0, 3, 3},
-    {"Krone", 0, 6, 4},
-    {"Sonnenbrille", 1, 1, 2},
-    {"Runde Brille", 1, 1, 1},
-    {"Taucherbrille", 1, 2, 3},
-    {"Schal", 2, 1, 4},
-    {"Fliege", 2, 1, 4},
-    {"Medaille", 2, 2, 2},
-    {"Ritterrüstung", 2, 4, 3},
-    {"Raumanzug", 2, 5, 2},
-    {"Laptop", 3, 1, 1},
-    {"Handy", 3, 1, 4},
-    {"Kakao", 3, 1, 0},
-    {"Schild", 3, 3, 3},
-    {"Gitarre", 3, 2, 1},
-    {"Schmetterling", 4, 1, 4},
-    {"Kätzchen", 4, 2, 4},
-    {"Mini-Drohne", 4, 3, 0},
-    {"Mini-Ufo", 4, 5, 2},
+    {"Kopfhörer", 0, 1, 1, 0},
+    {"Kappe", 0, 1, 2, 1},
+    {"Partyhut", 0, 1, 1, 2},
+    {"Ritterhelm", 0, 3, 3, 3},
+    {"Krone", 0, 6, 4, 4},
+    {"Sonnenbrille", 1, 1, 2, 9},
+    {"Runde Brille", 1, 1, 1, 9},
+    {"Taucherbrille", 1, 2, 3, 10},
+    {"Schal", 2, 1, 4, 13},
+    {"Fliege", 2, 1, 4, 14},
+    {"Medaille", 2, 2, 2, 16},
+    {"Ritterrüstung", 2, 4, 3, 17},
+    {"Raumanzug", 2, 5, 2, 17},
+    {"Laptop", 3, 1, 1, 18},
+    {"Handy", 3, 1, 4, 18},
+    {"Kakao", 3, 1, 0, 18},
+    {"Schild", 3, 3, 3, 18},
+    {"Gitarre", 3, 2, 1, 18},
+    {"Schmetterling", 4, 1, 4, 20},
+    {"Kätzchen", 4, 2, 4, 21},
+    {"Mini-Drohne", 4, 3, 0, 20},
+    {"Mini-Ufo", 4, 5, 2, 20},
+    {"Wollmütze", 0, 1, 2, 1},
+    {"Kochmütze", 0, 2, 0, 5},
+    {"Zauberhut", 0, 4, 1, 5},
+    {"Cowboyhut", 0, 3, 1, 6},
+    {"Blumenkranz", 0, 2, 4, 7},
+    {"Hasenohren", 0, 2, 4, 5},
+    {"Weihnachtsmütze", 0, 1, 4, 1},
+    {"Heiligenschein", 0, 8, 4, 8},
+    {"Herzbrille", 1, 2, 4, 9},
+    {"Sternbrille", 1, 3, 1, 9},
+    {"Schnurrbart", 1, 2, 1, 11},
+    {"Clownsnase", 1, 1, 1, 12},
+    {"VR-Brille", 1, 6, 1, 9},
+    {"Rettungsweste", 2, 3, 3, 17},
+    {"Blumenkette", 2, 1, 1, 15},
+    {"Goldkette", 2, 5, 4, 15},
+    {"Ringelpulli", 2, 2, 2, 17},
+    {"Zauberstab", 3, 4, 1, 18},
+    {"Eis", 3, 1, 0, 18},
+    {"Luftballon", 3, 1, 1, 19},
+    {"Teddy", 3, 2, 4, 18},
+    {"Lupe", 3, 3, 3, 18},
+    {"Gamepad", 3, 5, 1, 18},
+    {"Regenschirm", 3, 3, 3, 19},
+    {"Hündchen", 4, 3, 4, 21},
+    {"Pinguin", 4, 4, 4, 21},
+    {"Mini-Drache", 4, 9, 2, 20},
+    {"Kleiner Geist", 4, 6, 1, 20},
+    {"Marienkäfer", 4, 1, 3, 20},
+    {"Leuchtstern", 4, 7, 2, 20},
 };
 constexpr const char* kSlotNames[kSlots] = {"Kopf", "Gesicht", "Körper", "Hand", "Begleiter"};
 }  // namespace BooPetItems

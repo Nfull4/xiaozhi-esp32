@@ -53,7 +53,7 @@ void Things() {
         }
     }
     printf("Funde %d, laengste Pause %d\n", finds, longest);
-    assert(finds > 40 && longest <= 5);  // Some came as a present for a new level
+    assert(finds > 40 && longest <= 10);  // Presents in between start the count anew
     for (int n : p.state().worn) assert(n >= 0);
     assert(p.Help(BooPetItems::kFun) < 1 && p.Help(BooPetItems::kFun) >= 0.5f);
     BooPet greedy;  // Many actions without any time passing
@@ -73,13 +73,69 @@ void Things() {
         extra += r.level_up;
     }
     printf("Ohne Pause: %d Funde, %d Stufen\n", quick, extra);
-    assert(quick <= BooPet::kFindsPerDay + extra && extra < 6);
-    assert(p.Load(p.Save()) && p.Json(t).size() < 700);
+    assert(quick <= 45 && extra < 8);  // The needs are the limit: tired, full and clean
+    assert(p.Load(p.Save()) && p.Json(t).size() < 900);
     p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0), p.NextWorn(0);
+}
+
+void Figures() {
+    int64_t t = kNoon;
+    BooPet p;
+    p.Advance(t);
+    for (int i = 0; i < 6; i++) p.Played(12, true);
+    const int xp = p.state().xp, level = p.level();
+    assert(p.figure() == -1 && !p.SetFigure(-1) && !p.SetFigure(10) && BooPet::FigureIndex("x") == -1);
+    assert(p.SetFigure(BooPet::FigureIndex("kind")) && p.state().xp == xp && !p.SetFigure(6));  // Keeps what there is
+    p.SetScene(1);
+    const auto things = p.SaveFigure(6);
+    assert(p.SetFigure(3) && p.level() == 15 && p.state().food > 0);
+    for (int i = 0; i < BooPetItems::kCount; i++) assert(p.state().items[i] == BooPetItems::kMaxLevel);
+    for (int i = 0; i < BooPetItems::kSlots; i++) assert(BooPetItems::kItems[p.state().worn[i]].slot == i);
+    assert(p.SetScene(4));
+    Run(p, t, 3);
+    assert(!p.MayDiscover() && p.Discover().act == A::kNone);  // Has everything
+    p.Restart(t);
+    assert(p.level() == 15);
+    assert(p.SetFigure(0) && p.level() == 1 && p.state().scene == 0 && p.state().worn[0] == -1);
+    assert(p.SetFigure(6) && p.state().xp == xp && p.level() == level && p.SaveFigure(6) == things);
+    assert(p.Json(t).find("\"figur\":6,\"figuren\":[1,1,1,15,1,1," + std::to_string(level) + ",1,1,1]") != std::string::npos);
+    BooPet q;  // As after a restart
+    assert(q.Load(p.Save()));
+    for (int i = 0; i < 10; i++) q.LoadFigure(i, i == 3 ? p.SaveFigure(3) : "");
+    q.KnowFigure(6);
+    assert(q.Json(t) == p.Json(t) && q.SetFigure(3) && q.level() == 15 && q.state().worn[0] == 24);
+    BooPet v;
+    v.LoadFigure(2, "kaputt"), v.LoadFigure(2, "5"), v.LoadFigure(12, "5|"), v.LoadFigure(1, "100|9x");
+    assert(v.FigureLevel(2) == 1 && v.FigureLevel(1) == 3 && v.SetFigure(3) && v.level() == 15);
+    // From 2.19: 22 things and the day of the last find
+    BooPet o;
+    assert(o.Load("1;50;50;80;80;60;60;0;0;0;0;0;34;0;0;0;0;0;1;1;1797940800;1797940800|0000000100000000001000|-H--S|2|20809|2"));
+    assert(o.Owns(7) && o.Owns(18) && o.state().worn[1] == 7 && o.state().unlucky == 2 && o.state().search <= 5400);
+}
+
+void Discoveries() {
+    BooPet p;
+    int64_t t = kNoon;
+    p.Advance(t);
+    int found = 0;
+    for (int i = 0; i < 600; i++) {  // Ten hours with somebody who cares
+        p.Advance(t += 60);
+        if (p.state().food < 50) p.Feed(F::kPasta);
+        if (p.state().toilet > 60) p.Toilet();
+        if (p.MayDiscover()) {
+            const auto r = p.Discover();
+            assert(r.act == A::kDiscover && r.found >= 0 && !p.MayDiscover());
+            ++found;
+        }
+    }
+    printf("Von selbst in 10 Stunden: %d\n", found);
+    assert(found >= 6 && found <= 40);
 }
 
 int main() {
     Things();
+    Figures();
+    Discoveries();
     {   // No clock yet: nothing happens
         BooPet p; p.Advance(5); assert(p.state().last == 0 && p.state().food == 80);
     }
@@ -160,7 +216,7 @@ int main() {
             moods[static_cast<int>(p.mood())]++; const auto j = p.Json(t); longest = std::max(longest, j.size()); assert(j.back() != '"' || true); assert(j.find("\"ton\":") != std::string::npos);
             BooPet q; assert(q.Load(p.Save()));
         }
-        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 620);
+        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 720);
     }
     puts("All pet tests passed");
 }
