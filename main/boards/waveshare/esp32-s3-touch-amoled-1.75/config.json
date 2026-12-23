@@ -19,7 +19,9 @@
                 "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y",
                 "CONFIG_LISTENING_TIMEOUT_SECONDS=30",
                 "CONFIG_START_WITHOUT_SERVER=y",
-                "CONFIG_USE_DEVICE_AEC=y"
+                "CONFIG_BOO_PET_ONLY=y",
+                "CONFIG_WAKE_WORD_DISABLED=y",
+                "CONFIG_USE_AUDIO_PROCESSOR=n"
             ]
         }
     ]

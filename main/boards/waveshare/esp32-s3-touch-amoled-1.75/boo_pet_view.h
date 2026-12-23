@@ -23,7 +23,6 @@ public:
         std::function<void(Sound)> sound;
         std::function<void()> changed;             // The state should be saved soon
         std::function<void(const char*)> face;     // For figures with several faces
-        std::function<void()> bars;                // The bars were shown or hidden
         std::function<void(bool)> sky;             // Something is behind the figure now, or black again
     };
 
@@ -119,9 +118,6 @@ public:
         if (scene_ != Scene::kNone) {
             return;  // Let the little scene play
         }
-        const uint32_t now = lv_tick_get();
-        const bool twice = tapped_ && now - tap_ms_ < 550 && std::hypot(x - tap_x_, y - tap_y_) < 90;
-        tapped_ = false;
         const int button = ButtonAt(x, y);
         if (button >= 0) {
             Press(button);
@@ -131,17 +127,6 @@ public:
             OpenMenu(Menu::kMain);
             return;
         }
-        if (twice) {
-            SetBars(!bars_);
-            Toast(bars_ ? "Leiste ist wieder da." : "Leiste aus. Zweimal tippen holt sie zurück.", 2400);
-            Play(Sound::kTap);
-            if (cb_.bars) cb_.bars();
-            return;
-        }
-        tapped_ = true;
-        tap_ms_ = now;
-        tap_x_ = x;
-        tap_y_ = y;
         if ((pet_.state().piles > 0 || pet_.state().puddle) && y > 300 && y < 372 && ((x > 60 && x < 200) || (pet_.state().puddle && x > 250 && x < 390))) {
             Do(pet_.Wash());
             return;
@@ -153,7 +138,7 @@ public:
         }
     }
 
-    // The needs and the level around the edge, a double tap hides them
+    // The needs and the level around the edge, a swipe up or down shows or hides them
     bool bars() const { return bars_; }
     void SetBars(bool on) {
         bars_ = on;
@@ -1970,8 +1955,7 @@ private:
     lv_obj_t *prop_ = nullptr, *count_ = nullptr, *toast_ = nullptr;
     lv_obj_t *button_[kButtons] = {}, *button_icon_[kButtons] = {};
     lv_obj_t *level_ = nullptr, *level_badge_ = nullptr, *level_number_ = nullptr;
-    int shown_level_ = 0, tap_x_ = 0, tap_y_ = 0;
-    uint32_t tap_ms_ = 0;
+    int shown_level_ = 0;
     lv_obj_t *puddle_ = nullptr, *pad_[4] = {}, *pad_icon_[4] = {};
     int pad_x_[4] = {}, pad_y_[4] = {}, pad_ms_ = 0, order_length_ = 0, order_at_ = 0;
     uint8_t order_[kOrder] = {};
@@ -1984,7 +1968,7 @@ private:
     uint16_t* sky_pixels_ = nullptr;
     int sky_step_ = -1;
     bool sky_on_ = true;
-    bool bars_ = true, tapped_ = false;
+    bool bars_ = true;
     uint32_t meter_color_[kMeters] = {};
     lv_obj_t* count_dot_[kCountDots] = {};
     int count_shown_ = -1;

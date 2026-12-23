@@ -20,6 +20,9 @@ namespace BooRemote {
 // What the device is for
 enum UseMode { kBoth, kAssistantOnly, kPetOnly };
 
+// Without the assistant there is nothing to choose
+int StoredUseMode();
+
 struct PetCommand {
     std::string action;  // apfel, nudeln, kuchen, karotte, klo, waschen, medizin, streicheln,
                          // schlafen, sterne, training
@@ -42,6 +45,9 @@ void Start(std::function<void()> wake_up,
 // Asks the server for the pictures of another figure. done runs on the main task: true if they are
 // loaded with the next start.
 void RequestFigure(const std::string& figure, std::function<void(bool)> done);
+// Pet only: nothing connects to the server any more, so away from home the device asks it whether
+// the app wants something. may: whether it makes sense now, called on its own task.
+void StartPost(std::function<bool()> may);
 // When the app last asked something, in microseconds since the start
 int64_t LastRequestUs();
 }  // namespace BooRemote

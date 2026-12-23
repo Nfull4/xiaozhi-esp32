@@ -35,6 +35,11 @@
 #define TAG "BooRemote"
 
 namespace {
+#if CONFIG_BOO_PET_ONLY
+constexpr bool kHasAssistant = false;
+#else
+constexpr bool kHasAssistant = true;
+#endif
 constexpr int kPort = 8090;
 constexpr int kMaxBody = 4096;
 
@@ -95,6 +100,7 @@ std::string GetStatus() {
         cJSON* text = cJSON_CreateString(wake.c_str());
         char* quoted = cJSON_PrintUnformatted(text);
         const int mode = BooWakeMode::Clamp(Settings("wake", false).GetInt("mode", BooWakeMode::kAlways));
+        json += std::string(",\"nur_tama\":") + (kHasAssistant ? "false" : "true");
         json += ",\"wake\":{\"text\":" + std::string(quoted != nullptr ? quoted : "\"\"") +
                 ",\"on\":" + (audio.IsWakeWordRunning() ? "true" : "false") +
                 ",\"mode\":" + std::to_string(mode) + "}";
@@ -340,7 +346,7 @@ Applied Apply(const std::string& body) {
         pet.restart = cJSON_IsTrue(cJSON_GetObjectItem(item, "neu"));
     }
     item = cJSON_GetObjectItem(root, "use_mode");
-    const int use_mode = cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= BooRemote::kPetOnly ? item->valueint : -1;
+    const int use_mode = kHasAssistant && cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= BooRemote::kPetOnly ? item->valueint : -1;
     item = cJSON_GetObjectItem(root, "say");
     const std::string say = cJSON_IsString(item) && strlen(item->valuestring) <= 200 ? item->valuestring : "";
     std::string wake;
@@ -622,4 +628,83 @@ void BooRemote::RequestFigure(const std::string& figure, std::function<void(bool
     } else {
         done(false);
     }
+}
+
+int BooRemote::StoredUseMode() {
+    return kHasAssistant ? std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, kPetOnly) : kPetOnly;
+}
+
+namespace {
+std::function<bool()> may_post_;
+
+// One question: sends the state, the server answers as soon as the app wants something, after 25 s
+// at the latest. Returns the pause until the next one in seconds.
+int Post() {
+    std::string body;
+    {
+        auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+        if (!http) {
+            return 30;
+        }
+        http->SetTimeout(35000);
+        http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+        http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+        http->SetHeader("Content-Type", "application/json");
+        http->SetHeader("Accept-Encoding", "identity");
+        http->SetContent(GetStatus());
+        if (http->Open("POST", BooAlarm::GetServerUrl("boo/post"))) {
+            auto status = http->GetStatusCode();
+            char buffer[512];
+            while (status && *status == 200 && body.size() < kMaxBody) {
+                auto size = http->Read(buffer, sizeof(buffer));
+                if (!size || *size == 0) {
+                    break;
+                }
+                body.append(buffer, *size);
+            }
+        }
+        http->Close();
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return 30;
+    }
+    if (cJSON_IsTrue(cJSON_GetObjectItem(root, "aktiv"))) {
+        last_request_us_ = esp_timer_get_time();  // Keeps the network on
+    }
+    const cJSON* pause = cJSON_GetObjectItem(root, "pause");
+    const int seconds = cJSON_IsNumber(pause) ? std::clamp(pause->valueint, 0, 300) : 5;
+    bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(root, "update"));  // The next start loads it
+    const cJSON* command = nullptr;
+    cJSON_ArrayForEach(command, cJSON_GetObjectItem(root, "set")) {
+        char* text = cJSON_PrintUnformatted(command);
+        if (text != nullptr) {
+            reboot = Apply(text) == Applied::kOkReboot || reboot;
+            cJSON_free(text);
+        }
+    }
+    cJSON_Delete(root);
+    if (reboot) {
+        RebootSoon();
+        return 60;
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));  // The changes are made on the main task
+    return seconds;
+}
+}  // namespace
+
+void BooRemote::StartPost(std::function<bool()> may) {
+    if (may_post_) {
+        return;
+    }
+    may_post_ = std::move(may);
+    xTaskCreate(
+        [](void*) {
+            while (true) {
+                const int seconds = may_post_() ? Post() : 3;
+                vTaskDelay(pdMS_TO_TICKS(std::max(1, seconds * 1000)));
+            }
+        },
+        "boo_post", 8192, nullptr, 2, nullptr);
 }

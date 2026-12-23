@@ -976,6 +976,14 @@ config JC4827W543_EXTERNAL_AMP
         what a stock unit uses. Enable this only if you drive an external I2S
         amplifier from the expansion headers instead.
 
+config BOO_PET_ONLY
+    bool "Boo is a virtual pet only"
+    default n
+    depends on BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+    help
+        No voice assistant: no conversations, no wake word, no microphone. The
+        version with the assistant is kept in the branch boo-assistent.
+
 config START_WITHOUT_SERVER
     bool "Start with the stored server addresses when the server cannot be reached"
     default n

@@ -482,6 +482,15 @@ public:
         return x >= a.x1 - 45 && x <= a.x2 + 12 && y <= a.y2 + 26;
     }
 
+    void PetBars(bool on) {
+        DisplayLockGuard lock(this);
+        if (pet_view_ != nullptr && pet_view_->visible() && !pet_view_->playing() && pet_view_->bars() != on) {
+            pet_view_->SetBars(on);
+            pet_dirty_ = true;
+            ShowTopBar();
+        }
+    }
+
     void PetTap(int x, int y) {
         DisplayLockGuard lock(this);
         if (pet_view_ != nullptr) {
@@ -822,7 +831,7 @@ private:
             pet_self_ = settings.GetInt("self", 0) != 0;
         }
         pet_.Seed(esp_random());
-        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
+        use_mode_ = BooRemote::StoredUseMode();
         BooPetView::Callbacks callbacks;
         callbacks.sound = [](BooPetView::Sound sound) {
             const std::string_view* sounds[] = {&Lang::Sounds::OGG_PET_TAP, &Lang::Sounds::OGG_PET_HAPPY,
@@ -844,10 +853,6 @@ private:
             if (gif_controller_) {
                 gif_controller_->KeyOut();
             }
-        };
-        callbacks.bars = [this]() {
-            pet_dirty_ = true;
-            ShowTopBar();
         };
         callbacks.face = [this](const char* face) {
             pet_face_ = true;
@@ -1960,7 +1965,7 @@ private:
         }
         ++shake_count_;
         power_save_timer_->WakeUp();
-        if (display_->PetShake()) {
+        if (display_->PetShake() || use_mode_ == BooRemote::kPetOnly) {
             return;  // An exercise in the pet mode
         }
         const bool cross = display_->PetFigure() == BooPet::kAngry;
@@ -2152,7 +2157,8 @@ private:
         const int dx = end_x - start_x;
         const int dy = end_y - start_y;
         const bool swipe = std::abs(dx) >= 90 && std::abs(dx) > 2 * std::abs(dy);
-        ESP_LOGI(TAG, "Touch %d,%d to %d,%d%s", start_x, start_y, end_x, end_y, swipe ? " swipe" : "");
+        const bool vertical = std::abs(dy) >= 80 && std::abs(dy) > 2 * std::abs(dx);
+        ESP_LOGI(TAG, "Touch %d,%d to %d,%d%s", start_x, start_y, end_x, end_y, swipe ? " swipe" : vertical ? " vertical" : "");
         last_touch_x_ = start_x;
         last_touch_y_ = start_y;
         last_touch_dx_ = dx;
@@ -2161,6 +2167,16 @@ private:
                 power_save_timer_->WakeUp();
                 display_->PickerTouch(swipe, dx < 0, start_x, start_y);
             });
+            return;
+        }
+        if (vertical) {
+            if (display_->PetVisible()) {  // Up shows the bars, down hides them
+                app.Schedule([this, up = dy < 0]() {
+                    pet_opened_ = false;
+                    power_save_timer_->WakeUp();
+                    display_->PetBars(up);
+                });
+            }
             return;
         }
         if (!swipe && app.GetDeviceState() == kDeviceStateIdle && display_->OnNetworkIcon(start_x, start_y)) {
@@ -2176,8 +2192,7 @@ private:
                 pet_opened_ = false;
                 power_save_timer_->WakeUp();
                 if (swipe && use_mode_ == BooRemote::kPetOnly) {
-                    display_->PetSay("Fürs WLAN tippe oben auf das WLAN-Zeichen.", 3500);
-                    return;
+                    return;  // There is no other screen
                 }
                 swipe ? display_->ShowPet(false) : display_->PetTap(start_x, start_y);
             });
@@ -2417,6 +2432,9 @@ private:
 
     // 初始化工具
     void InitializeTools() {
+#if CONFIG_BOO_PET_ONLY
+        return;  // Nobody asks for them
+#endif
         auto &mcp_server = McpServer::GetInstance();
         mcp_server.AddTool("self.system.reconfigure_wifi",
             "End this conversation and enter WiFi configuration mode.\n"
@@ -2444,7 +2462,7 @@ private:
 
 public:
     WaveshareEsp32s3TouchAMOLED1inch75() : boot_button_(BOOT_BUTTON_GPIO, false, 0, 350) {
-        use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
+        use_mode_ = BooRemote::StoredUseMode();
         InitializePowerSaveTimer();
         InitializeCodecI2c();
 #if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75
@@ -2551,6 +2569,13 @@ public:
                          [this](const BooRemote::PetCommand& command) { ChangePet(command); },
                          [this](int mode) { ChangeUseMode(mode); },
                          [this]() { return StatusJson(); });
+#if CONFIG_BOO_PET_ONLY
+        BooRemote::StartPost([this]() {
+            return WifiManager::GetInstance().IsConnected() && !network_rests_ && !screen_off_ &&
+                   !Application::GetInstance().IsOffline() &&
+                   Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        });
+#endif
     }
 
     virtual AudioCodec* GetAudioCodec() override {
