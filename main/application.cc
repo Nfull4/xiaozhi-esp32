@@ -472,6 +472,11 @@ void Application::CheckAssetsVersion() {
         display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
 
         // Mobile connections break now and then. The old package stays until a new one is complete.
+        const std::string next_name = settings.GetString("next_name");
+        settings.EraseKey("next_name");
+        if (assets.two_slots()) {  // Its content is lost now, whatever happens
+            settings.SetString("name" + std::to_string(1 - assets.slot()), "");
+        }
         bool success = false;
         for (int attempt = 0; attempt < 4 && !success; attempt++) {
             if (attempt > 0) {
@@ -486,6 +491,9 @@ void Application::CheckAssetsVersion() {
             });
         }
 
+        if (success) {
+            settings.SetString("name" + std::to_string(assets.slot()), next_name);
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         vTaskDelay(pdMS_TO_TICKS(1000));
 

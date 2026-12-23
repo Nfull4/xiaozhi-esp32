@@ -132,7 +132,65 @@ void Discoveries() {
     assert(found >= 6 && found <= 40);
 }
 
+void Drinks() {
+    using D = BooPet::Drink;
+    BooPet p;
+    int64_t t = kNoon;
+    p.Advance(t);
+    const float before = p.state().bladder;
+    assert(p.DrinkUp(D::kWater).act == A::kDrink && p.state().bladder > before + 20);
+    while (p.state().bladder < 75) p.DrinkUp(D::kWater);
+    assert(p.mood() == M::kToilet && std::string(p.Text()).find("Pipi") != std::string::npos);
+    const float big = p.state().toilet;
+    assert(p.Toilet(BooPet::kSmall).ok() && p.state().bladder == 0 && p.state().toilet == big);
+    assert(p.Toilet(BooPet::kSmall).act == A::kRefuse && p.Toilet(BooPet::kBig).act == A::kRefuse);
+    int n = 0;
+    while (p.DrinkUp(D::kCoffee).ok()) p.Toilet(BooPet::kSmall), assert(++n < 5);
+    assert(n == 2 && p.ToggleSleep().act == A::kRefuse);
+    BooPet beer;
+    beer.Advance(t);
+    n = 0;
+    while (beer.DrinkUp(D::kBeer).ok()) beer.Toilet(BooPet::kSmall), assert(++n < 5);
+    assert(n == 2 && beer.tipsy() > 60);
+    Run(beer, t, 2);
+    assert(beer.tipsy() == 0);
+    BooPet child;
+    child.Advance(t);
+    child.SetFigure(BooPet::kChild);
+    for (D d : {D::kBeer, D::kEnergy, D::kCoffee}) assert(child.DrinkUp(d).act == A::kRefuse);
+    assert(child.DrinkUp(D::kJuice).ok());
+    // Nobody helps: a puddle, washing takes it away, everything is kept
+    BooPet q;
+    t = kNoon;
+    q.Advance(t);
+    while (!q.state().puddle) Run(q, t, .5), assert(t < kNoon + 86400);
+    BooPet copy;
+    assert(copy.Load(q.Save()) && copy.state().puddle && copy.Save() == q.Save());
+    if (q.state().sleeping) q.ToggleSleep();
+    assert(q.Wash().ok() && !q.state().puddle);
+    // How much a tireless user gets without any time passing
+    BooPet g;
+    g.Advance(kNoon);
+    g.SetFigure(0);
+    int found = 0, last = 0;
+    for (int i = 0; i < 6000; i++) {
+        BooPet::Result r;
+        switch (i % 9) {
+            case 0: case 1: case 2: r = g.DrinkUp(static_cast<D>(i / 9 % 6)); break;
+            case 3: r = g.Toilet(BooPet::kSmall); break;
+            case 4: r = g.Toilet(BooPet::kBig); break;
+            case 5: r = g.Feed(static_cast<F>(i / 9 % 6)); break;
+            case 6: r = g.Medicine(); break;
+            case 7: r = g.Wash(); break;
+            default: r = g.MayPlay().ok() ? g.Played(12, true) : g.MayPlay(); break;
+        }
+        if (r.found >= 0) ++found, last = i;
+    }
+    printf("Ohne Pause mit Getraenken: %d Funde, letzter bei %d, Stufe %d\n", found, last, g.level());
+}
+
 int main() {
+    Drinks();
     Things();
     Figures();
     Discoveries();
@@ -162,7 +220,7 @@ int main() {
         while (p.state().piles == 0) { Run(p, t, .5); p.Feed(F::kApple); p.Stroke(); assert(t < kNoon + 86400); }
         assert(p.state().piles == 1); assert(p.Wash().ok()); assert(p.state().piles == 0 && p.state().clean == 100);
         assert(p.Wash().act == A::kRefuse);
-        p.Toilet(); assert(p.Toilet().act == A::kRefuse);
+        p.Toilet(), p.Toilet(); assert(p.Toilet().act == A::kRefuse);
     }
     {   // Total neglect makes it ill, never dead; it recovers
         BooPet p; int64_t t = kNoon; p.Advance(t); bool sick = false, angry = false;
@@ -170,7 +228,7 @@ int main() {
         assert(sick && angry);
         if (p.state().sleeping) p.ToggleSleep();
         assert(p.Feed(F::kApple).act == A::kRefuse && p.MayPlay().act == A::kRefuse);
-        assert(p.Medicine().ok()); p.Wash(); p.Toilet(); p.Feed(F::kPasta); p.Feed(F::kPasta); for (int i = 0; i < 12; i++) p.Stroke();
+        assert(p.Medicine().ok()); p.Wash(); p.Toilet(), p.Toilet(); p.Feed(F::kPasta); p.Feed(F::kPasta); for (int i = 0; i < 12; i++) p.Stroke();
         for (int i = 0; i < 3; i++) p.Played(12, true);
         assert(!p.state().sick); Run(p, t, 1); assert(!p.state().sick);
     }
@@ -210,13 +268,13 @@ int main() {
         std::mt19937 g(7); BooPet p; int64_t t = kNoon; size_t longest = 0; int moods[12] = {};
         for (int i = 0; i < 200000; i++) {
             t += g() % 300; if (g() % 5000 == 0) t += g() % 400000; p.Advance(t);
-            switch (g() % 60) { case 0: p.Feed(static_cast<F>(g() % 4)); break; case 1: p.Toilet(); break; case 2: p.Wash(); break; case 3: p.Medicine(); break;
+            switch (g() % 60) { case 0: p.Feed(static_cast<F>(g() % 6)); break; case 1: p.Toilet(static_cast<BooPet::Business>(int(g() % 3) - 1)); break; case 2: p.Wash(); break; case 3: p.Medicine(); break; case 8: p.DrinkUp(static_cast<BooPet::Drink>(g() % 6)); break; case 9: p.SetFigure(g() % 10); break;
                 case 4: p.Stroke(); break; case 5: p.ToggleSleep(); break; case 6: if (p.MayPlay().ok()) p.Played(g() % 80, g() % 2); break; case 7: if (p.MayPlay().ok()) p.Trained(g() % 120); break; }
             const auto& s = p.state(); for (float v : {s.food, s.fun, s.energy, s.clean, s.love, s.toilet, s.belly, s.misery}) assert(v >= 0 && v <= 100);
             moods[static_cast<int>(p.mood())]++; const auto j = p.Json(t); longest = std::max(longest, j.size()); assert(j.back() != '"' || true); assert(j.find("\"ton\":") != std::string::npos);
             BooPet q; assert(q.Load(p.Save()));
         }
-        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 720);
+        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 760);
     }
     puts("All pet tests passed");
 }

@@ -22,9 +22,10 @@ public:
         kHappy, kContent, kSleeping, kSick, kOverfed, kToilet, kHungry, kTired, kDirty, kLonely,
         kBored, kAngry
     };
-    enum class Food { kApple, kPasta, kCake, kCarrot };
+    enum class Food { kApple, kPasta, kCake, kCarrot, kPizza, kBurger };
+    enum class Drink { kWater, kJuice, kCocoa, kCoffee, kEnergy, kBeer };
     enum class Act {
-        kNone, kRefuse, kEat, kToilet, kWash, kMedicine, kStroke, kSleep, kWakeUp, kPlay, kTrain,
+        kNone, kRefuse, kEat, kDrink, kToilet, kWash, kMedicine, kStroke, kSleep, kWakeUp, kPlay, kTrain,
         kDiscover
     };
     struct Result {
@@ -41,6 +42,10 @@ public:
     static constexpr const char* kFigureIds[kFigures] = {"blau",  "rot",  "gruen", "violett", "silber",
                                                          "augen", "kind", "muse",  "moosi",
                                                          "rick"};
+    static constexpr const char* kFigureNames[kFigures] = {"Sven",  "Rudi",   "Gustav", "Violetta", "Sterling",
+                                                           "Pixel", "Emilio", "Nougat", "Moosi",    "Angry Rick"};
+    static constexpr int kChild = 6;   // No beer, coffee or energy drinks for him
+    static constexpr int kAngry = 9;   // Does not like to be shaken for long
     static constexpr int kGifted = 3;  // The violet one has everything from the start
     struct Own {
         int xp = 0;
@@ -51,12 +56,13 @@ public:
         int level() const { return 1 + static_cast<int>(std::sqrt(xp / 25.0)); }
     };
 
-    // Everything that is kept. Needs run from 0 (bad) to 100 (good), toilet and belly from 0
-    // (good) to 100 (bad).
+    // Everything that is kept. Needs run from 0 (bad) to 100 (good); toilet (the big business),
+    // bladder and belly fill up from 0 (good) to 100 (bad).
     struct State : Own {
         float food = 80, fun = 70, energy = 85, clean = 95, love = 70;
-        float toilet = 10, belly = 0, misery = 0;
+        float toilet = 10, bladder = 10, belly = 0, misery = 0;
         int piles = 0;
+        bool puddle = false;
         bool sick = false, sleeping = false;
         int strength = 0, record = 0, meals = 0, games = 0, trainings = 0;
         int scene = 0;
@@ -133,10 +139,10 @@ public:
         const int bad = (s_.food < 20) + (s_.fun < 20) + (s_.energy < 15) + (s_.clean < 25) +
                         (s_.love < 20);
         if (bad >= 3) return Mood::kAngry;
-        if (s_.toilet >= 75) return Mood::kToilet;
+        if (Urge() >= 75) return Mood::kToilet;
         if (s_.food < 30) return Mood::kHungry;
         if (s_.energy < 20) return Mood::kTired;
-        if (s_.clean < 30 || s_.piles > 0) return Mood::kDirty;
+        if (s_.clean < 30 || s_.piles > 0 || s_.puddle) return Mood::kDirty;
         if (s_.love < 28) return Mood::kLonely;
         if (s_.fun < 28) return Mood::kBored;
         return s_.food + s_.fun + s_.energy + s_.clean + s_.love >= 330 ? Mood::kHappy
@@ -243,6 +249,17 @@ public:
         return std::max(0.5f, 1.0f - 0.08f * levels - 0.02f * std::min(level() - 1, 10));
     }
 
+    // The fuller one of the two
+    float Urge() const { return std::max(s_.toilet, s_.bladder); }
+    // Coffee and energy drinks keep it awake, beer makes it sway. Both wear off.
+    float kick() const { return kick_; }
+    float tipsy() const { return tipsy_; }
+    const char* Text() const {
+        const Mood m = mood();
+        if (m != Mood::kToilet) return MoodText(m);
+        return s_.bladder < 75 ? "Ich muss mal groß!" : s_.toilet < 75 ? "Ich muss mal Pipi!" : "Ich muss dringend aufs Klo!";
+    }
+
     // Something needs a hand now
     bool Needs() const {
         const Mood m = mood();
@@ -305,7 +322,8 @@ public:
         if (s_.belly >= 60) return Refuse("Nein danke, mein Bauch tut weh.");
         struct Values { float food, fun, energy, toilet, belly; };
         static constexpr Values kValues[] = {
-            {15, 0, 2, 8, 0}, {32, 2, 5, 16, 0}, {18, 12, 4, 10, 14}, {12, 0, 5, 7, 0}};
+            {15, 0, 2, 8, 0}, {32, 2, 5, 16, 0}, {18, 12, 4, 10, 14}, {12, 0, 5, 7, 0},
+            {30, 8, 4, 15, 8}, {28, 9, 4, 14, 10}};
         const Values& v = kValues[static_cast<int>(food)];
         const float over = s_.food + v.food - 100;
         s_.food = Limit(s_.food + v.food);
@@ -319,6 +337,10 @@ public:
             text = "Uff, das war zu viel!";
         } else if (over > 0) {
             text = "Puh, ich bin pappsatt.";
+        } else if (food == Food::kPizza) {
+            text = "Pizza! Mein Lieblingsessen!";
+        } else if (food == Food::kBurger) {
+            text = "Mjam, saftig!";
         } else if (food == Food::kCake) {
             text = "Kuchen! Du bist der Beste!";
         } else if (s_.food < 45) {
@@ -327,22 +349,56 @@ public:
         return Done(Act::kEat, text, over > 10 ? 0 : 3, over > 10 ? 0 : 25);
     }
 
-    Result Toilet() {
+    Result DrinkUp(Drink drink) {
         if (s_.sleeping) return Refuse("Pst, ich schlafe.");
-        if (s_.toilet < 25) return Refuse("Ich muss gerade nicht.");
-        const bool urgent = s_.toilet >= 75;
-        s_.toilet = 0;
-        s_.belly = Limit(s_.belly - 25);
+        if (s_.sick && drink != Drink::kWater) return Refuse("Ich bin krank. Nur Wasser, bitte.");
+        if (figure_ == kChild && drink >= Drink::kCoffee) return Refuse("Dafür bin ich noch zu klein. Lieber Saft!");
+        if (s_.belly >= 60) return Refuse("Nein danke, mein Bauch tut weh.");
+        if (s_.bladder >= 95) return Refuse("Zuerst muss ich aufs Klo!");
+        const bool awake = drink == Drink::kCoffee || drink == Drink::kEnergy;
+        if (awake && kick_ >= 60) return Refuse("Noch mehr, und ich schlafe nie wieder!");
+        if (drink == Drink::kBeer && tipsy_ >= 60) return Refuse("Genug, mir dreht sich schon alles.");
+        struct Values { float food, fun, energy, bladder, belly; const char* text; };
+        static constexpr Values kValues[] = {{0, 1, 1, 24, 2, "Ah, das erfrischt!"},
+                                             {4, 5, 2, 22, 4, "Fruchtig! Mehr davon!"},
+                                             {8, 9, 1, 18, 8, "Mmh, schön warm!"},
+                                             {0, 3, 14, 26, 4, "Jetzt bin ich wach!"},
+                                             {2, 8, 22, 28, 10, "Wuhu, volle Power!"},
+                                             {6, 14, -8, 34, 8, "Prost!"}};
+        const Values& v = kValues[static_cast<int>(drink)];
+        s_.food = Limit(s_.food + v.food);
+        s_.fun = Limit(s_.fun + v.fun);
+        s_.energy = Limit(s_.energy + v.energy);
+        s_.bladder = Limit(s_.bladder + v.bladder);
+        s_.belly = Limit(s_.belly + v.belly);
+        if (awake) kick_ += drink == Drink::kEnergy ? 45 : 30;
+        if (drink == Drink::kBeer) tipsy_ += 35;
+        return Done(Act::kDrink, v.text, 1, 8);
+    }
+
+    enum Business { kUrgent = -1, kSmall, kBig };
+    Result Toilet(Business which = kUrgent) {
+        if (s_.sleeping) return Refuse("Pst, ich schlafe.");
+        if (which == kUrgent) which = s_.bladder >= s_.toilet ? kSmall : kBig;
+        float& full = which == kSmall ? s_.bladder : s_.toilet;
+        if (full < 20) return Refuse(which == kSmall ? "Ich muss gerade nicht Pipi." : "Ich muss gerade nicht groß.");
+        const bool urgent = full >= 75;
+        full = 0;
+        if (which == kBig) {
+            s_.belly = Limit(s_.belly - 25);
+        }
         s_.fun = Limit(s_.fun + 3);
-        return Done(Act::kToilet, urgent ? "Puh, das war knapp!" : "Ah, viel besser!", 3, 12);
+        return Done(Act::kToilet, urgent ? "Puh, das war knapp!" : which == kSmall ? "Ah, viel besser!"
+                                                                                   : "Uff, das war nötig!", 2, 10);
     }
 
     Result Wash() {
         if (s_.sleeping) return Refuse("Pst, ich schlafe.");
-        if (s_.clean > 92 && s_.piles == 0) return Refuse("Ich bin doch blitzblank!");
-        const int chance = s_.piles > 0 ? 55 : s_.clean < 70 ? 40 : 20;  // More dirt hides more
+        if (s_.clean > 92 && s_.piles == 0 && !s_.puddle) return Refuse("Ich bin doch blitzblank!");
+        const int chance = s_.piles > 0 || s_.puddle ? 55 : s_.clean < 70 ? 40 : 20;  // More dirt hides more
         s_.clean = 100;
         s_.piles = 0;
+        s_.puddle = false;
         s_.fun = Limit(s_.fun + 4);
         return Done(Act::kWash, "Alles sauber und frisch!", 3, chance);
     }
@@ -350,6 +406,7 @@ public:
     Result Medicine() {
         if (s_.sleeping) return Refuse("Pst, ich schlafe.");
         if (!s_.sick && s_.belly < 40) return Refuse("Ich bin doch gesund!");
+        const bool was_sick = s_.sick;
         s_.sick = false;
         s_.misery = 0;
         s_.belly = std::min(s_.belly, 10.0f);
@@ -357,7 +414,7 @@ public:
         // Enough strength to recover, otherwise it would fall ill again at once
         s_.food = std::max(s_.food, 35.0f);
         s_.clean = std::max(s_.clean, 40.0f);
-        return Done(Act::kMedicine, "Danke, jetzt geht es mir besser.", 3);
+        return Done(Act::kMedicine, "Danke, jetzt geht es mir besser.", was_sick ? 3 : 0);
     }
 
     Result Stroke() {
@@ -380,7 +437,8 @@ public:
             }
             return Done(Act::kWakeUp, "Guten Morgen!", s_.energy - slept_from_ >= 10 ? 2 : 0);
         }
-        if (s_.toilet >= 75) return Refuse("Zuerst muss ich aufs Klo!");
+        if (Urge() >= 75) return Refuse("Zuerst muss ich aufs Klo!");
+        if (kick_ >= 40) return Refuse("Schlafen? Ich bin viel zu aufgedreht!");
         if (s_.energy > 85) return Refuse("Ich bin hellwach!");
         s_.sleeping = true;
         slept_from_ = s_.energy;
@@ -397,8 +455,12 @@ public:
         return r;
     }
 
+    // Shaken for too long
+    void Anger() { s_.love = Limit(s_.love - 8); }
+
     // points: stars caught, or 5 for a win, 2 for a draw, 1 for a loss
-    Result Played(int points, bool counts_for_record) {
+    // told: what it says instead, for the games with their own count
+    Result Played(int points, bool counts_for_record, const char* told = nullptr) {
         points = std::clamp(points, 0, 60);
         s_.fun = Limit(s_.fun + 10 + std::min(points, 15) * 2.0f);
         s_.love = Limit(s_.love + 5);
@@ -410,7 +472,9 @@ public:
             s_.record = points;
         }
         char text[48];
-        if (!counts_for_record) {
+        if (told != nullptr) {
+            snprintf(text, sizeof(text), "%s", told);
+        } else if (!counts_for_record) {
             snprintf(text, sizeof(text), "%s",
                      points >= 5 ? "Du hast gewonnen!" : points >= 2 ? "Unentschieden!"
                                                                     : "Ha, ich habe gewonnen!");
@@ -463,7 +527,7 @@ public:
                  s_.piles, s_.sick, s_.sleeping, s_.xp, s_.strength, s_.record, s_.meals, s_.games,
                  s_.trainings, s_.scene, s_.sound, static_cast<long long>(s_.born),
                  static_cast<long long>(s_.last));
-        return std::string(b) + "|" + SaveOwn(s_);
+        return std::string(b) + "|" + SaveOwn(s_) + "|" + std::to_string(Round(s_.bladder)) + (s_.puddle ? "|1" : "|0");
     }
 
     bool Load(const std::string& text) {
@@ -503,7 +567,16 @@ public:
         s.sound = v[19] != 0;
         s.born = static_cast<int64_t>(std::clamp(v[20], 0.0, 1e11));
         s.last = static_cast<int64_t>(std::clamp(v[21], 0.0, 1e11));
-        LoadOwn(s, p);
+        p = LoadOwn(s, p);
+        int rest[2] = {10, 0};
+        for (int& value : rest) {
+            if (*p != '|') break;
+            char* end = nullptr;
+            value = static_cast<int>(std::clamp(std::strtol(p + 1, &end, 10), 0L, 100L));
+            p = end;
+        }
+        s.bladder = static_cast<float>(rest[0]);
+        s.puddle = rest[1] == 1;
         s_ = s;
         return true;
     }
@@ -515,12 +588,12 @@ public:
         char b[640];
         snprintf(b, sizeof(b),
                  "{\"stimmung\":\"%s\",\"text\":\"%s\",\"satt\":%d,\"spass\":%d,\"energie\":%d,"
-                 "\"sauber\":%d,\"liebe\":%d,\"klo\":%d,\"bauch\":%d,\"haufen\":%d,\"krank\":%s,"
+                 "\"sauber\":%d,\"liebe\":%d,\"klo\":%d,\"blase\":%d,\"bauch\":%d,\"haufen\":%d,\"pfuetze\":%d,\"krank\":%s,"
                  "\"schlaeft\":%s,\"stufe\":%d,\"fortschritt\":%d,\"xp\":%d,\"kraft\":%d,"
                  "\"rekord\":%d,\"mahlzeiten\":%d,\"spiele\":%d,\"trainings\":%d,\"tage\":%d,"
                  "\"szene\":%d,\"ton\":%s",
-                 MoodId(m), MoodText(m), Round(s_.food), Round(s_.fun), Round(s_.energy),
-                 Round(s_.clean), Round(s_.love), Round(s_.toilet), Round(s_.belly), s_.piles,
+                 MoodId(m), Text(), Round(s_.food), Round(s_.fun), Round(s_.energy),
+                 Round(s_.clean), Round(s_.love), Round(s_.toilet), Round(s_.bladder), Round(s_.belly), s_.piles, s_.puddle ? 1 : 0,
                  s_.sick ? "true" : "false", s_.sleeping ? "true" : "false", level(), progress(),
                  s_.xp, s_.strength, s_.record, s_.meals, s_.games, s_.trainings, age_days(now),
                  s_.scene, s_.sound ? "true" : "false");
@@ -578,14 +651,15 @@ private:
         return text + "|" + std::to_string(own.unlucky) + "|" + std::to_string(own.search);
     }
 
-    static void LoadOwn(Own& s, const char* p) {
+    // Returns where it stopped
+    static const char* LoadOwn(Own& s, const char* p) {
         int i = 0;
         for (; *p != 0 && *p != '|'; p++, i++) {
             if (i < BooPetItems::kCount && *p >= '0' && *p <= '0' + BooPetItems::kMaxLevel) {
                 s.items[i] = static_cast<uint8_t>(*p - '0');
             }
         }
-        if (*p == 0) return;
+        if (*p == 0) return p;
         i = 0;
         for (++p; *p != 0 && *p != '|'; p++, i++) {
             const int item = *p - 'A';
@@ -596,12 +670,13 @@ private:
         }
         s.search = kLongestSearch;
         for (int* value : {&s.unlucky, &s.search}) {
-            if (*p != '|') return;
+            if (*p != '|') return p;
             char* end = nullptr;
             *value = static_cast<int>(std::clamp(std::strtol(p + 1, &end, 10), 0L, 1000000L));
             p = end;
         }
         s.search = std::min(s.search, kLongestSearch);
+        return p;
     }
 
     int Random(int count) {
@@ -620,7 +695,10 @@ private:
         if (chance <= 0) {
             return;
         }
-        if (s_.unlucky < 4 && Random(100) >= chance) {
+        // Many finds one after the other make the next one rarer for a while, otherwise eating and
+        // drinking all the time would bring everything in an hour. Presents always come.
+        if (chance < 100 && (recent_ >= 4 || s_.unlucky < 4) &&
+            Random(100) * (1 + recent_ * recent_ / 4) >= chance) {
             ++s_.unlucky;
             return;
         }
@@ -632,6 +710,7 @@ private:
         int pick = Random(sum), item = 0;
         while ((pick -= Weight(item)) >= 0) ++item;
         s_.unlucky = 0;
+        if (chance < 100) recent_ += 1;
         ++s_.items[item];
         r.found = item;
         r.found_text = s_.items[item] == 1
@@ -677,12 +756,21 @@ private:
         Fall(s_.food, 7 * pace * Help(BooPetItems::kFood), floor);
         Fall(s_.fun, 7 * pace * Help(BooPetItems::kFun), floor);
         Fall(s_.love, 6 * pace * Help(BooPetItems::kLove), floor);
-        Fall(s_.clean, (3 + 8 * s_.piles) * pace * Help(BooPetItems::kClean), floor);
+        Fall(s_.clean, (3 + 8 * s_.piles + (s_.puddle ? 5 : 0)) * pace * Help(BooPetItems::kClean), floor);
         if (!s_.sleeping) {
             Fall(s_.energy, 5 * pace * Help(BooPetItems::kEnergy), 0);
         }
         s_.belly = Limit(s_.belly - 14 * hours);
-        s_.toilet = Limit(s_.toilet + 9 * pace);
+        kick_ = std::max(0.0f, kick_ - 25 * hours);
+        tipsy_ = std::max(0.0f, tipsy_ - 40 * hours);
+        recent_ = std::max(0.0f, recent_ - 5 * hours);
+        s_.toilet = Limit(s_.toilet + 5 * pace);
+        s_.bladder = Limit(s_.bladder + 11 * pace);
+        if (s_.bladder >= 100 && !s_.sleeping) {
+            s_.puddle = true;
+            s_.bladder = 0;
+            s_.clean = Limit(s_.clean - 12);
+        }
         if (s_.toilet >= 100 && !s_.sleeping) {
             if (s_.piles < kMaxPiles) {
                 ++s_.piles;
@@ -708,6 +796,8 @@ private:
     int figure_ = -1;  // Not known yet
     uint32_t seed_ = 20261222;
     float slept_from_ = 100;
+    float kick_ = 0, tipsy_ = 0;
+    float recent_ = 0;  // Finds of the last time, one fewer every twelve minutes
 };
 
 #endif  // BOO_PET_H

@@ -39,6 +39,9 @@ void Start(std::function<void()> wake_up,
            std::function<void(int)> wake_mode, std::function<void(const PetCommand&)> pet,
            std::function<void(int)> use_mode,
            std::function<std::string()> extra_status);
+// Asks the server for the pictures of another figure. done runs on the main task: true if they are
+// loaded with the next start.
+void RequestFigure(const std::string& figure, std::function<void(bool)> done);
 // When the app last asked something, in microseconds since the start
 int64_t LastRequestUs();
 }  // namespace BooRemote

@@ -13,6 +13,7 @@
 #include "display/lvgl_display/lvgl_display.h"
 #include "mcp_server.h"
 #include "settings.h"
+#include "system_info.h"
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -440,9 +441,56 @@ Applied Apply(const std::string& body) {
         if (!assets_url.empty()) {
             Settings settings("assets", true);
             settings.SetString("download_url", assets_url);
+            settings.SetString("next_name", pet.figure);
         }
     });
     return reboot ? Applied::kOkReboot : Applied::kOk;
+}
+
+struct FigureJob {
+    std::string figure;
+    std::function<void(bool)> done;
+};
+
+void FigureTask(void* arg) {
+    std::unique_ptr<FigureJob> job(static_cast<FigureJob*>(arg));
+    std::string body;
+    {
+        auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+        if (http) {
+            http->SetTimeout(10000);
+            http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+            http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+            http->SetHeader("Accept-Encoding", "identity");
+            if (http->Open("GET", BooAlarm::GetServerUrl("boo/figur?name=" + job->figure))) {
+                auto status = http->GetStatusCode();
+                char buffer[256];
+                while (status && *status == 200 && body.size() < 1024) {
+                    auto size = http->Read(buffer, sizeof(buffer));
+                    if (!size || *size == 0) {
+                        break;
+                    }
+                    body.append(buffer, *size);
+                }
+            }
+            http->Close();
+        }
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    const cJSON* item = cJSON_GetObjectItem(root, "url");
+    const std::string url = cJSON_IsString(item) ? item->valuestring : "";
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "Figure %s: %s", job->figure.c_str(), url.empty() ? "no answer" : "ready to load");
+    Application::GetInstance().Schedule([url, figure = job->figure, done = job->done]() {
+        if (!url.empty()) {
+            Settings settings("assets", true);
+            settings.SetString("download_url", url);
+            settings.SetString("next_name", figure);
+        }
+        done(!url.empty());
+    });
+    job.reset();
+    vTaskDelete(nullptr);
 }
 
 // Only the server can call these, the language model does not see them
@@ -565,4 +613,13 @@ void BooRemote::Start(std::function<void()> wake_up,
     set.handler = HandleSet;
     httpd_register_uri_handler(server, &set);
     ESP_LOGI(TAG, "Ready on port %d", kPort);
+}
+
+void BooRemote::RequestFigure(const std::string& figure, std::function<void(bool)> done) {
+    auto job = std::make_unique<FigureJob>(FigureJob{figure, done});
+    if (xTaskCreate(FigureTask, "boo_figure", 6144, job.get(), 2, nullptr) == pdPASS) {
+        job.release();
+    } else {
+        done(false);
+    }
 }

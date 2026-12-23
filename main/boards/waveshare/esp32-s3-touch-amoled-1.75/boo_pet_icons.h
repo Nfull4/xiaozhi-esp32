@@ -44,6 +44,18 @@ enum Id {
     kSchnee,
     kRucksack,
     kGeschenk,
+    kPizza,
+    kBurger,
+    kTrinken,
+    kWasser,
+    kSaft,
+    kKakao,
+    kKaffee,
+    kEnergy,
+    kBier,
+    kTropfen,
+    kPfuetze,
+    kMerken,
     kCount
 };
 extern const lv_image_dsc_t kIcons[kCount];

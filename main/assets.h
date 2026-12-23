@@ -57,6 +57,13 @@ private:
     // A large partition holds two packages. A new one goes to the unused half, so the old one
     // stays until the new one is complete and checked.
     static constexpr size_t kSlotSize = 4 * 1024 * 1024;
+public:
+    // Two packages have room. The board may name what is in each: "name0" and "name1" in the
+    // settings "assets", "next_name" is the one that is loaded next.
+    int slot() const { return slot_; }
+    bool two_slots() const { return HasTwoSlots(); }
+
+private:
     bool HasTwoSlots() const { return partition_ != nullptr && partition_->size >= 2 * kSlotSize; }
     size_t SlotSize() const { return HasTwoSlots() ? kSlotSize : partition_->size; }
     static bool LoadSrmodelsFromIndex(Assets* assets, cJSON* root = nullptr);

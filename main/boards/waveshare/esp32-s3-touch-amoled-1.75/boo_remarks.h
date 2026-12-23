@@ -20,7 +20,8 @@ public:
     static constexpr int kPerMood = 5;
     static constexpr int64_t kForgiveMs = 60000;
 
-    const Remark& Next(int64_t now_ms, uint32_t random) {
+    // cross: the figure that loses its temper when it is shaken again and again
+    const Remark& Next(int64_t now_ms, uint32_t random, bool cross = false) {
         mood_ = last_ms_ == 0 || now_ms - last_ms_ > kForgiveMs ? 0 : mood_ < 2 ? mood_ + 1 : 2;
         last_ms_ = now_ms;
         // Never the same one twice in a row
@@ -29,7 +30,7 @@ public:
             index++;
         }
         previous_[mood_] = index;
-        return kRemarks[mood_][index];
+        return cross && mood_ > 0 ? kCross[mood_ - 1][index] : kRemarks[mood_][index];
     }
 
     static std::string UrlEncode(const std::string& text) {
@@ -65,6 +66,19 @@ private:
           {"Jetzt reicht es aber! Schüttel doch einen Apfelbaum!", "angry", BooGesture::kJump},
           {"Ich glaube, da ist gerade eine Schraube locker geworden.", "confused",
            BooGesture::kStagger}}},
+    }};
+
+    static constexpr std::array<std::array<Remark, kPerMood>, 2> kCross = {{
+        {{{"Hey! Mein Sakko ist frisch gebügelt!", "angry", BooGesture::kShiver},
+          {"Vorsicht, Freundchen. Das war einmal zu viel.", "angry", BooGesture::kShiver},
+          {"Finger weg! Du verknitterst mich!", "angry", BooGesture::kJump},
+          {"Ich zähle jetzt bis drei. Eins, zwei …", "angry", BooGesture::kShiver},
+          {"Sag mal, geht's noch?", "angry", BooGesture::kJump}}},
+        {{{"Jetzt reicht's! Hör sofort auf!", "angry", BooGesture::kShiver},
+          {"Noch einmal, und ich rede kein Wort mehr mit dir!", "angry", BooGesture::kShiver},
+          {"Ich bin richtig sauer! Stell mich hin!", "angry", BooGesture::kJump},
+          {"Meine Goldkette! Das zahlst du mir!", "angry", BooGesture::kShiver},
+          {"Raus hier! Ich brauche jetzt meine Ruhe!", "angry", BooGesture::kJump}}},
     }};
 
     int mood_ = 0;

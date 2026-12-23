@@ -116,11 +116,15 @@ public:
     }
 
     bool Render(int item, float width, float height, float tilt) {
-        Free();
         if (item < 0 || item >= kDrawingCount) {
+            Free();
             return false;
         }
-        const Drawing& d = kDrawings[item];
+        return Render(kDrawings[item], width, height, tilt);
+    }
+
+    bool Render(const Drawing& d, float width, float height, float tilt) {
+        Free();
         const float sx = std::clamp(width, 16.0f, 330.0f) / 128, sy = std::clamp(height, 16.0f, 330.0f) / 128;
         const float c = std::cos(tilt * 3.14159265f / 180), s = std::sin(tilt * 3.14159265f / 180);
         float x0 = 1e6f, y0 = 1e6f, x1 = -1e6f, y1 = -1e6f;

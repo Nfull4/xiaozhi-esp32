@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <ctime>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,8 @@
 #include "boo_finger.h"
 #include "boo_gesture.h"
 #include "boo_pet_view.h"
+#include "boo_figures.h"
+#include "assets.h"
 #include "boo_orientation.h"
 #include "boo_remarks.h"
 #include "boo_remote.h"
@@ -173,6 +176,9 @@ private:
     // Pet mode, everything under the display lock
     BooPet pet_;
     std::unique_ptr<BooPetView> pet_view_;
+    BooFigurePicker picker_;
+    std::function<void(int)> figure_chosen_;
+    bool pet_self_ = false;  // The figure was changed here and the server does not know it yet
     lv_timer_t* pet_timer_ = nullptr;
     bool pet_dirty_ = false;
     bool pet_face_ = false;    // SetEmotion comes from the pet itself
@@ -515,15 +521,24 @@ public:
             }
         }
         BooPet::Result r;
-        BooPet::Food food = BooPet::Food::kApple;
-        if (action == "apfel" || action == "nudeln" || action == "kuchen" || action == "karotte") {
-            food = action == "apfel"    ? BooPet::Food::kApple
-                   : action == "nudeln" ? BooPet::Food::kPasta
-                   : action == "kuchen" ? BooPet::Food::kCake
-                                        : BooPet::Food::kCarrot;
-            r = pet_.Feed(food);
-        } else if (action == "klo") {
-            r = pet_.Toilet();
+        int icon = BooPetIcons::kApfel;
+        // In the order of BooPet::Food and BooPet::Drink
+        static constexpr const char* kFoods[] = {"apfel", "nudeln", "kuchen", "karotte", "pizza", "burger"};
+        static constexpr const char* kDrinks[] = {"wasser", "saft", "kakao", "kaffee", "energy", "bier"};
+        const auto index = [&action](const auto& names) {
+            const auto found = std::find(std::begin(names), std::end(names), action);
+            return found == std::end(names) ? -1 : static_cast<int>(found - std::begin(names));
+        };
+        if (const int food = index(kFoods); food >= 0) {
+            icon = BooPetView::IconOf(static_cast<BooPet::Food>(food));
+            r = pet_.Feed(static_cast<BooPet::Food>(food));
+        } else if (const int drink = index(kDrinks); drink >= 0) {
+            icon = BooPetView::IconOf(static_cast<BooPet::Drink>(drink));
+            r = pet_.DrinkUp(static_cast<BooPet::Drink>(drink));
+        } else if (action == "klo" || action == "klein" || action == "gross") {
+            const bool small = action == "klein" || (action == "klo" && pet_.state().bladder >= pet_.state().toilet);
+            pet_view_->SetSmall(small);
+            r = pet_.Toilet(small ? BooPet::kSmall : BooPet::kBig);
         } else if (action == "waschen") {
             r = pet_.Wash();
         } else if (action == "medizin") {
@@ -532,7 +547,7 @@ public:
             r = pet_.Stroke();
         } else if (action == "schlafen") {
             r = pet_.ToggleSleep();
-        } else if (action == "sterne" || action == "training") {
+        } else if (action == "sterne" || action == "training" || action == "ball" || action == "merken") {
             r = pet_.MayPlay();
             if (r.ok()) {
                 if (!pet_view_->visible()) {
@@ -540,6 +555,11 @@ public:
                 }
                 if (pet_view_->busy()) {
                     return pet_text_ = "Moment, ich bin gleich so weit.";
+                }
+                if (action == "ball" || action == "merken") {
+                    action == "ball" ? pet_view_->StartBall() : pet_view_->StartMemory();
+                    return pet_text_ = action == "ball" ? "Los, halt den Ball auf meinem Bildschirm oben!"
+                                                        : "Pass gut auf, was auf meinem Bildschirm leuchtet!";
                 }
                 action == "sterne" ? pet_view_->StartStars() : pet_view_->StartTraining();
                 return pet_text_ = action == "sterne" ? "Los, fang die Sterne auf meinem Bildschirm!"
@@ -552,7 +572,7 @@ public:
         if (r.found >= 0) {
             pet_text_ += " " + r.found_text;
         }
-        pet_view_->Do(r, food);
+        pet_view_->Do(r, icon);
         pet_dirty_ = true;
         return pet_text_;
     }
@@ -591,17 +611,56 @@ public:
         pet_dirty_ = true;
     }
 
+    int PetFigure() {
+        DisplayLockGuard lock(this);
+        return pet_.figure();
+    }
+
+    // ---------------------------------------------------------------- choosing a figure
+    void OnFigureChosen(std::function<void(int)> chosen) { figure_chosen_ = std::move(chosen); }
+    bool PickerVisible() {
+        DisplayLockGuard lock(this);
+        return picker_.visible();
+    }
+    bool MayPick() {
+        DisplayLockGuard lock(this);
+        return pet_view_ != nullptr && !picker_.visible() && !(pet_view_->visible() && pet_view_->playing());
+    }
+    // spare: whose pictures are in the other half of the memory
+    void OpenPicker(const std::string& spare, bool online) {
+        DisplayLockGuard lock(this);
+        picker_.Open(pet_.figure(), online, [this, spare](int figure) {
+            return BooFigurePicker::Info{pet_.FigureLevel(figure), spare == BooPet::kFigureIds[figure]};
+        });
+    }
+    void ClosePicker() {
+        DisplayLockGuard lock(this);
+        picker_.Close();
+    }
+    void PickerTouch(bool swipe, bool left, int x, int y) {
+        DisplayLockGuard lock(this);
+        if (picker_.visible()) {
+            swipe ? picker_.OnSwipe(left) : picker_.OnTap(x, y);
+        }
+    }
+
     // Main task: another figure with its own level and things. Saved at once, because it comes
     // together with the restart that loads its pictures.
-    void SetPetFigure(const std::string& id) {
+    // self: chosen on the device, the server has to learn it
+    void SetPetFigure(const std::string& id, bool self = false) {
         {
             DisplayLockGuard lock(this);
             const int before = pet_.figure();
-            if (pet_view_ == nullptr || !pet_.SetFigure(BooPet::FigureIndex(id))) {
+            if (pet_view_ == nullptr) {
                 return;
             }
+            const bool changed = pet_.SetFigure(BooPet::FigureIndex(id));
+            if (!changed && (pet_self_ == self || BooPet::FigureIndex(id) != before)) {
+                return;
+            }
+            pet_self_ = self;
             ESP_LOGI(TAG, "Pet figure %s, level %d", id.c_str(), pet_.level());
-            pet_left_figure_ = before;
+            pet_left_figure_ = changed ? before : -1;
             pet_view_->GearChanged();
             pet_view_->SceneryChanged();
         }
@@ -614,7 +673,7 @@ public:
         std::string json = pet_.Json(PetNow());
         json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
                 ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
-                ",\"himmel\":" + (pet_view_ == nullptr || pet_view_->sky() ? "true" : "false") +
+                ",\"selbst\":" + (pet_self_ ? "true" : "false") + ",\"himmel\":" + (pet_view_ == nullptr || pet_view_->sky() ? "true" : "false") +
                 ",\"leiste\":" + (pet_view_ == nullptr || pet_view_->bars() ? "true" : "false") +
                 ",\"takt_ms\":" + std::to_string(static_cast<int>(pet_average_ms_)) + ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
         return json;
@@ -623,7 +682,7 @@ public:
     // Main task only, writes to the settings memory
     void SavePet() {
         std::string state, left;
-        bool remind = true, bars = true, sky = true;
+        bool remind = true, bars = true, sky = true, self = false;
         int figure = -1, left_figure = -1;
         {
             DisplayLockGuard lock(this);
@@ -634,6 +693,7 @@ public:
             figure = pet_.figure();
             bars = pet_view_->bars();
             sky = pet_view_->sky();
+            self = pet_self_;
             left_figure = pet_left_figure_;
             pet_left_figure_ = -1;
             if (left_figure >= 0) {
@@ -654,6 +714,7 @@ public:
         settings.SetInt("remind", remind ? 1 : 0);
         settings.SetInt("bars", bars ? 1 : 0);
         settings.SetInt("sky", sky ? 1 : 0);
+        settings.SetInt("self", self ? 1 : 0);
     }
 
     void PlayGesture(BooGesture::Kind kind) {
@@ -756,6 +817,7 @@ private:
             pet_remind_ = settings.GetInt("remind", 1) != 0;
             bars = settings.GetInt("bars", 1) != 0;
             sky = settings.GetInt("sky", 1) != 0;
+            pet_self_ = settings.GetInt("self", 0) != 0;
         }
         pet_.Seed(esp_random());
         use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
@@ -790,6 +852,9 @@ private:
         };
         pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
         pet_view_->Create(lv_screen_active(), emoji_box_, emoji_image_);
+        picker_.Create(lv_screen_active(), [this](int figure) {
+            if (figure_chosen_) figure_chosen_(figure);
+        });
         pet_view_->SetBars(bars);
         pet_view_->SetSky(sky);
         if (use_mode_ == BooRemote::kPetOnly) {
@@ -870,6 +935,9 @@ private:
             return;
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if (!idle && picker_.visible()) {
+            picker_.Close();  // A conversation or a reminder needs the screen
+        }
         // A reminder that could only be shown as text stays readable
         const bool text = bottom_bar_ != nullptr && !lv_obj_has_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
         // Found a network while playing: the start with the server runs behind the pet
@@ -1879,7 +1947,9 @@ private:
         if (display_->PetShake()) {
             return;  // An exercise in the pet mode
         }
-        const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random());
+        const bool cross = display_->PetFigure() == BooPet::kAngry;
+        const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random(), cross);
+        const bool angry = cross && strcmp(remark.emotion, "angry") == 0;
         display_->PlayGesture(remark.gesture);
         // In a conversation or without network the gesture has to do
         if (app.IsOffline()) {
@@ -1887,7 +1957,7 @@ private:
         }
         app.PlayNotification(
             BooAlarm::GetServerUrl("boo/spruch?text=" + BooRemarks::UrlEncode(remark.text)), "Boo",
-            remark.text, display_->HasFace("shaken") ? "shaken" : remark.emotion);
+            remark.text, display_->HasFace("shaken") && !angry ? "shaken" : remark.emotion);
     }
 
     // Called on the main task by the phone app
@@ -1971,6 +2041,10 @@ private:
         // Where the finger came down and where it was last
         int start_x = 0;
         int start_y = 0;
+        // A long press in one place chooses another figure
+        constexpr int64_t kHintMs = 1800, kHoldMs = 5000;
+        int64_t start_ms = 0;
+        int hold = 0;  // 0 nothing yet, 1 told about it, 2 opened, -1 the finger moved
         int x = 0;
         int y = 0;
         while (true) {
@@ -1985,7 +2059,19 @@ private:
                         pressed = true;
                         start_x = x;
                         start_y = y;
+                        start_ms = now_ms;
+                        hold = 0;
                         ++touch_taps_;
+                    } else if (hold == 0 && std::abs(x - start_x) + std::abs(y - start_y) > 50) {
+                        hold = -1;
+                    } else if (hold == 0 && now_ms - start_ms > kHintMs) {
+                        hold = MayPickFigure() ? 1 : -1;
+                        if (hold == 1) {
+                            display_->ShowNotification("Weiter drücken: Figur wechseln", 3400);
+                        }
+                    } else if (hold == 1 && now_ms - start_ms > kHoldMs) {
+                        hold = 2;
+                        Application::GetInstance().Schedule([this]() { PickFigure(); });
                     }
                     break;
                 case TouchRead::kNoTouch:
@@ -2002,9 +2088,59 @@ private:
             }
             if (pressed && now_ms - last_touch_ms > kReleaseMs) {
                 pressed = false;
-                OnTouched(start_x, start_y, x, y);
+                if (hold <= 0) {
+                    OnTouched(start_x, start_y, x, y);
+                }
             }
         }
+    }
+
+    // Touch task
+    bool MayPickFigure() {
+        return !screen_off_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle && display_->MayPick();
+    }
+
+    // Main task from here on
+    void PickFigure() {
+        if (!MayPickFigure()) {
+            return;
+        }
+        pet_opened_ = false;
+        power_save_timer_->WakeUp();
+        const int slot = Assets::GetInstance().slot();
+        display_->OpenPicker(Settings("assets", false).GetString("name" + std::to_string(1 - slot)),
+                             WifiManager::GetInstance().IsConnected());
+    }
+
+    void ChangeFigure(int figure) {
+        const std::string id = BooPet::kFigureIds[figure];
+        auto& app = Application::GetInstance();
+        const int other = 1 - Assets::GetInstance().slot();
+        const bool here = Settings("assets", false).GetString("name" + std::to_string(other)) == id;
+        const bool online = WifiManager::GetInstance().IsConnected() && !app.IsOffline();
+        if (here) {
+            Settings("assets", true).SetInt("slot", other);
+            display_->SetPetFigure(id, true);
+            if (!online) {
+                app.Reboot();
+                return;
+            }
+        }
+        if (!here && !online) {
+            display_->ShowNotification("Dafür brauche ich WLAN", 3500);
+            return;
+        }
+        display_->ShowNotification(here ? "Ich ziehe mich um …" : "Ich hole die neue Figur …", 9000);
+        BooRemote::RequestFigure(here ? id + "&da=1" : id, [this, id, here](bool loaded) {
+            if (loaded && !here) {
+                display_->SetPetFigure(id);
+            }
+            if (loaded || here) {
+                Application::GetInstance().Reboot();
+                return;
+            }
+            display_->ShowNotification("Das hat nicht geklappt", 3500);
+        });
     }
 
     // Touch task, when the finger is lifted: a tap or a swipe
@@ -2022,6 +2158,13 @@ private:
         last_touch_x_ = start_x;
         last_touch_y_ = start_y;
         last_touch_dx_ = dx;
+        if (display_->PickerVisible()) {
+            app.Schedule([this, swipe, dx, start_x, start_y]() {
+                power_save_timer_->WakeUp();
+                display_->PickerTouch(swipe, dx < 0, start_x, start_y);
+            });
+            return;
+        }
         if (!swipe && app.GetDeviceState() == kDeviceStateIdle && display_->OnNetworkIcon(start_x, start_y)) {
             app.Schedule([this]() {
                 pet_opened_ = false;
@@ -2286,12 +2429,13 @@ private:
             });
         mcp_server.AddTool("self.pet.status",
             "Your own state as a virtual pet: mood, food, fun, energy, cleanliness, love (0 bad, 100 "
-            "good), toilet and belly ache (0 good, 100 bad), level. Use it when the user asks how you "
+            "good), toilet, bladder and belly ache (0 good, 100 bad), level. Use it when the user asks how you "
             "are, whether you are hungry, tired or need something. Answer in the first person.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue { return display_->PetJson(); });
         mcp_server.AddTool("self.pet.care",
-            "The user cares for you as a virtual pet. action is one of: apfel, nudeln, kuchen, karotte "
-            "(feeds you), klo (toilet), waschen, medizin, streicheln, schlafen (sleep or wake up). "
+            "The user cares for you as a virtual pet. action is one of: apfel, nudeln, kuchen, karotte, "
+            "pizza, burger (feeds you), wasser, saft, kakao, kaffee, energy, bier (gives you a drink), "
+            "klein, gross (toilet), waschen, medizin, streicheln, schlafen (sleep or wake up). "
             "Returns what you say to it, repeat that in your own words.",
             PropertyList({Property("action", kPropertyTypeString)}),
             [this](const PropertyList& properties) -> ReturnValue {
@@ -2380,6 +2524,17 @@ public:
             offline_test_ = settings.GetInt("offline_test", 0) != 0;
             if (offline_test_) {
                 settings.EraseKey("offline_test");
+            }
+        }
+        display_->OnFigureChosen([this](int figure) {
+            Application::GetInstance().Schedule([this, figure]() { ChangeFigure(figure); });
+        });
+        {   // The first start with names: what is shown now
+            Settings assets("assets", true);
+            const std::string name = "name" + std::to_string(Assets::GetInstance().slot());
+            const int figure = display_->PetFigure();
+            if (figure >= 0 && assets.GetString(name).empty() && assets.GetString("download_url").empty()) {
+                assets.SetString(name, BooPet::kFigureIds[figure]);
             }
         }
         WifiBoard::StartNetwork();
