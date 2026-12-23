@@ -18,7 +18,7 @@
 // as well. Call everything with the display lock held.
 class BooPetView {
 public:
-    enum class Sound { kTap, kHappy, kEat, kSad, kLevel };
+    enum class Sound { kTap, kHappy, kEat, kSad, kLevel, kGrowl, kSnort, kGrumble, kShout };
     struct Callbacks {
         std::function<void(Sound)> sound;
         std::function<void()> changed;             // The state should be saved soon
@@ -194,7 +194,7 @@ public:
             }
             Toast(shakes_ == 1 ? "Hey! Nicht schütteln!" : "Ich warne dich!", 2400);
             shake_head_ms_ = 900;
-            Play(Sound::kSad);
+            Play(shakes_ == 1 ? Sound::kGrumble : Sound::kGrowl);
             return true;
         }
         if (scene_ == Scene::kTraining) {
@@ -265,7 +265,8 @@ public:
                     rage_ms_ -= 7000;
                     Toast(rage_ms_ > 0 ? "Grrr!" : "Na gut. Wieder Freunde.", 2200);
                     shake_head_ms_ = rage_ms_ > 0 ? 400 : 0;
-                    Play(rage_ms_ > 0 ? Sound::kSad : Sound::kHappy);
+                    Play(rage_ms_ > 0 ? Sound::kSnort : Sound::kHappy);
+                    growl_ms_ = 3500;
                     break;
                 }
                 hop_ms_ = 500;
@@ -333,7 +334,7 @@ public:
             return;
         }
         t_ += ms;
-        rage_ms_ = std::max<int>(0, rage_ms_ - static_cast<int>(ms));
+        StepRage(static_cast<int>(ms));
         idle_ms_ += ms;
         refresh_ms_ += ms;
         if (refresh_ms_ >= 1000) {
@@ -1353,8 +1354,45 @@ private:
         for (int i = 0; i < 6; i++) {
             Emit(BooPetIcons::kDampf, i % 2 ? 180 : 286, 80, i % 2 ? -Rnd(30, 80) : Rnd(30, 80), -Rnd(40, 80), 150, 1100, i * 110);
         }
-        Play(Sound::kSad);
+        Play(Sound::kShout);
+        growl_ms_ = 2600;
         Refresh();
+    }
+    // Growls, snorts and grumbles until it has calmed down
+    void StepRage(int ms) {
+        if (rage_ms_ <= 0) {
+            return;
+        }
+        rage_ms_ -= ms;
+        if (rage_ms_ <= 0) {
+            rage_ms_ = 0;
+            if (scene_ == Scene::kNone) {
+                Toast("Hmpf. Ich hab mich wieder beruhigt.", 2600);
+                Play(Sound::kSnort);
+            }
+            return;
+        }
+        if ((growl_ms_ -= ms) > 0 || scene_ != Scene::kNone) {
+            return;
+        }
+        growl_ms_ = 2800 + Rnd(0, 1400);
+        growl_ = (growl_ + Rnd(1, 2)) % 3;  // Never the same one twice in a row
+        switch (growl_) {
+            case 0:
+                Play(Sound::kGrowl);
+                shake_head_ms_ = 1100;
+                break;
+            case 1:
+                Play(Sound::kSnort);
+                for (int i = 0; i < 4; i++) {  // Out of both sides of the nose
+                    Emit(BooPetIcons::kDampf, i % 2 ? 214 : 252, 150, i % 2 ? -90 : 90, 25, 90, 700, i / 2 * 330);
+                }
+                break;
+            default:
+                Play(Sound::kGrumble);
+                hop_ms_ = 520;
+                break;
+        }
     }
 
     // ------------------------------------------------------------------ ball
@@ -1874,7 +1912,7 @@ private:
     uint8_t order_[kOrder] = {};
     bool showing_ = false, small_ = true;
     float ball_x_ = 0, ball_y_ = 0, ball_vx_ = 0, ball_vy_ = 0;
-    int rage_ms_ = 0, shakes_ = 0;
+    int rage_ms_ = 0, shakes_ = 0, growl_ms_ = 0, growl_ = 0;
     uint32_t shake_ms_ = 0;
     lv_image_dsc_t sky_dsc_ = {};
     uint16_t* sky_pixels_ = nullptr;

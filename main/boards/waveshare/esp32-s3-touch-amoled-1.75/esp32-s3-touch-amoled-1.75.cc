@@ -827,7 +827,9 @@ private:
         callbacks.sound = [](BooPetView::Sound sound) {
             const std::string_view* sounds[] = {&Lang::Sounds::OGG_PET_TAP, &Lang::Sounds::OGG_PET_HAPPY,
                                                 &Lang::Sounds::OGG_PET_EAT, &Lang::Sounds::OGG_PET_SAD,
-                                                &Lang::Sounds::OGG_PET_LEVEL};
+                                                &Lang::Sounds::OGG_PET_LEVEL, &Lang::Sounds::OGG_PET_GROWL,
+                                                &Lang::Sounds::OGG_PET_SNORT, &Lang::Sounds::OGG_PET_GRUMBLE,
+                                                &Lang::Sounds::OGG_PET_SHOUT};
             const std::string_view data = *sounds[static_cast<int>(sound)];
             Application::GetInstance().Schedule([data]() {
                 auto& app = Application::GetInstance();
