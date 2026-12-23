@@ -179,14 +179,23 @@ public:
             return false;
         }
         idle_ms_ = 0;
-        if (pet_.figure() == BooPet::kAngry && !pet_.state().sleeping) {
+        // This one does not train when it is shaken, it gets cross. Only a training that was started
+        // on purpose counts the shakes.
+        if (pet_.figure() == BooPet::kAngry && scene_ != Scene::kTraining) {
+            if (scene_ != Scene::kNone && rage_ms_ <= 0) {
+                return true;  // Let the little scene play
+            }
             const uint32_t now = lv_tick_get();
-            shakes_ = now - shake_ms_ > 5000 ? 1 : shakes_ + 1;
+            shakes_ = now - shake_ms_ > 12000 ? 1 : shakes_ + 1;
             shake_ms_ = now;
-            if (rage_ms_ > 0 || shakes_ >= 7) {
+            if (rage_ms_ > 0 || shakes_ >= 3) {
                 Rage();
                 return true;
             }
+            Toast(shakes_ == 1 ? "Hey! Nicht schütteln!" : "Ich warne dich!", 2400);
+            shake_head_ms_ = 900;
+            Play(Sound::kSad);
+            return true;
         }
         if (scene_ == Scene::kTraining) {
             rep_ms_ = 0;
