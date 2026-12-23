@@ -39,7 +39,7 @@ inline constexpr BooCharacter kBooCharacters[] = {
     {"verschlafen und verschmust", 1, 0.8f, 1.8f, 0.9f, 1.5f, 2, 2, "Mmh, süß und warm.",
      {"Gähn … nur fünf Minuten.", "Kuscheln?", "Ist schon Schlafenszeit?", "Mein Kissen vermisst mich."},
      {"Mmh, kuschelig.", "Nicht aufhören, ich schlafe gleich ein.", "Du bist so schön warm."}},
-    {"verfressen, denkt immer ans Essen", 2, 1, 1, 1.1f, 0.9f, 4, 1, "Pizza! Darf ich deine auch noch?",
+    {"verfressen, trinkt gerne Bier", 2, 1, 1, 1.1f, 0.9f, 4, 5, "Ah, genau das hat gefehlt!",
      {"Gibt es bald was zu essen?", "Riecht es hier nach Pizza?", "Mein Bauch hat geknurrt. Hast du es gehört?",
       "Nur ein kleiner Happen, ja?"},
      {"Schön. Und jetzt ein Snack?", "Mein Bauch mag das auch!", "Hast du Krümel an den Fingern?"}},

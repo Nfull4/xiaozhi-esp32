@@ -41,10 +41,10 @@ public:
     // Every figure has its own level and its own things, in the order of the phone app
     static constexpr int kFigures = 10;
     static constexpr const char* kFigureIds[kFigures] = {"blau",  "rot",  "gruen", "violett", "alina",
-                                                         "augen", "kind", "muse",  "moosi",
+                                                         "augen", "kind", "muse",  "ray",
                                                          "rick"};
     static constexpr const char* kFigureNames[kFigures] = {"Sven",  "Rudi",   "Gustav", "Violetta", "Alina",
-                                                           "Pixel", "Emilio", "Nougat", "Moosi",    "Angry Rick"};
+                                                           "Pixel", "Emilio", "Nougat", "Ray",    "Angry Rick"};
     static constexpr int kNeedy = 4;   // Wants attention: gets lonely and bored faster
     static constexpr int kSporty = 1, kTidy = 2, kShy = 5, kHungry = 8;
     static constexpr int kChild = 6;   // No beer, coffee or energy drinks for him
