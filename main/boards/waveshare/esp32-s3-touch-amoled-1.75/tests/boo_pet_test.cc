@@ -189,7 +189,45 @@ void Drinks() {
     printf("Ohne Pause mit Getraenken: %d Funde, letzter bei %d, Stufe %d\n", found, last, g.level());
 }
 
+void Characters() {
+    static_assert(sizeof(kBooCharacters) / sizeof(kBooCharacters[0]) == BooPet::kFigures);
+    const auto after = [](int figure, double hours) {
+        BooPet p;
+        int64_t t = kNoon;
+        p.Advance(t);
+        p.SetFigure(figure);
+        Run(p, t, hours);
+        return p.state();
+    };
+    const auto normal = after(0, 3);
+    assert(after(BooPet::kHungry, 3).food < normal.food - 15 && after(BooPet::kChild, 3).fun < normal.fun - 15);
+    assert(after(BooPet::kNeedy, 3).love < normal.love - 15 && after(BooPet::kTidy, 3).clean < normal.clean - 5);
+    assert(after(7, 3).energy < normal.energy - 5 && after(3, 3).energy > normal.energy);
+    for (int f = 0; f < BooPet::kFigures; f++) {
+        const auto& c = kBooCharacters[f];
+        for (const char* text : c.idle) assert(std::string(text).size() < 60);
+        BooPet p;
+        p.Advance(kNoon);
+        p.SetFigure(f);
+        assert(c.favourite_food >= 0 || c.favourite_drink >= 0);
+        if (c.favourite_drink >= 0) {
+            const auto r = p.DrinkUp(static_cast<BooPet::Drink>(c.favourite_drink));
+            assert(r.ok() && r.text == c.favourite);  // Nobody loves what it is not allowed to have
+        }
+        BooPet q;
+        q.Advance(kNoon);
+        q.SetFigure(f);
+        int64_t t = kNoon;
+        Run(q, t, 5);
+        if (c.favourite_food >= 0) assert(q.Feed(static_cast<F>(c.favourite_food)).text == c.favourite);
+        // A day without anybody and nobody is worse than ill
+        Run(q, t, 24);
+        assert(q.Json(t).find(c.kind) != std::string::npos && q.Json(t).size() < 900);
+    }
+}
+
 int main() {
+    Characters();
     Drinks();
     Things();
     Figures();
@@ -274,7 +312,7 @@ int main() {
             moods[static_cast<int>(p.mood())]++; const auto j = p.Json(t); longest = std::max(longest, j.size()); assert(j.back() != '"' || true); assert(j.find("\"ton\":") != std::string::npos);
             BooPet q; assert(q.Load(p.Save()));
         }
-        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 760);
+        printf("JSON max %zu, Save %zu, Stufe %d, Stimmungen:", longest, p.Save().size(), p.level()); for (int m : moods) printf(" %d", m); puts(""); assert(longest < 820);
     }
     puts("All pet tests passed");
 }

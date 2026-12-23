@@ -198,6 +198,16 @@ public:
             Play(shakes_ == 1 ? Sound::kGrumble : Sound::kGrowl);
             return true;
         }
+        if (pet_.figure() == BooPet::kShy && scene_ == Scene::kNone && !pet_.state().sleeping) {
+            static constexpr const char* kWords[] = {"Huch! Hast du mich erschreckt!", "Hilfe, alles wackelt!", "Ist es vorbei?"};
+            Toast(kWords[Rnd(0, 2)], 2400);
+            scare_ms_ = 2600;
+            shake_head_ms_ = 1300;
+            for (int i = 0; i < 3; i++) Emit(BooPetIcons::kTraene, 180 + 53 * i, 95, Rnd(-40, 40), -50, 70, 800, i * 80, 220);
+            Play(Sound::kSad);
+            Refresh();
+            return true;
+        }
         if (scene_ == Scene::kTraining) {
             rep_ms_ = 0;
             score_ += 2;  // Shaking is hard work, it counts as three
@@ -348,6 +358,7 @@ public:
         t_ += ms;
         StepRage(static_cast<int>(ms));
         StepAttention(static_cast<int>(ms));
+        scare_ms_ = std::max(0, scare_ms_ - static_cast<int>(ms));
         idle_ms_ += ms;
         refresh_ms_ += ms;
         if (refresh_ms_ >= 1000) {
@@ -762,7 +773,7 @@ private:
         Hide(puddle_, !s.puddle || playing());
         const auto m = Mood();
         if (cb_.face) {
-            cb_.face(Pouting() ? "sad" : BooPet::MoodFace(m));
+            cb_.face(scare_ms_ > 0 ? "surprised" : Pouting() ? "sad" : BooPet::MoodFace(m));
         }
         SetIcon(bubble_icon_, MoodIcon(m));
         const bool quiet = scene_ != Scene::kNone;
@@ -1375,7 +1386,7 @@ private:
     bool Pouting() const { return pet_.figure() == BooPet::kNeedy && ignored_ >= 3 && !pet_.state().sleeping; }
     // Whoever does not look after this one gets reminded, and in the end it sulks
     void StepAttention(int ms) {
-        if (pet_.figure() != BooPet::kNeedy || pet_.state().sleeping || pet_.state().sick) {
+        if (pet_.figure() < 0 || pet_.state().sleeping || pet_.state().sick || rage_ms_ > 0) {
             wait_ms_ = ignored_ = 0;
             return;
         }
@@ -1383,26 +1394,30 @@ private:
             wait_ms_ = 0;
             return;
         }
-        if ((wait_ms_ += ms) < patience_ms_ || toast_ms_ > 0) {
+        const bool needy = pet_.figure() == BooPet::kNeedy;
+        if ((wait_ms_ += ms) < (needy ? patience_ms_ : 2 * patience_ms_) || toast_ms_ > 0) {
             return;
         }
-        static constexpr const char* kLines[3][4] = {
-            {"Na, was machst du gerade?", "Wie findest du mein Kleid?", "Erzähl mir was!", "Spielst du was mit mir?"},
+        // The others just talk to themselves now and then
+        static constexpr const char* kLines[2][4] = {
             {"Hallo? Ich bin auch noch da!", "Du beachtest mich gar nicht.", "Einmal streicheln, bitte!", "Schau mich mal an!"},
             {"Gut, dann schmolle ich eben.", "Hmpf. Ich rede nicht mehr mit dir.", "Ein Kompliment wäre jetzt nett.", "Ich warte immer noch …"}};
-        const int stage = std::min(ignored_, 2);
+        const int stage = needy ? std::min(ignored_, 2) : 0;
         int line = Rnd(0, 2);
         if (line >= said_) ++line;  // Not the same one again
         said_ = line;
-        Toast(kLines[stage][line], 3400);
+        Toast(stage == 0 ? pet_.character().idle[line] : kLines[stage - 1][line], 3400);
         if (stage == 0) {
             hop_ms_ = 520;
-            Emit(BooPetIcons::kHerz, 300, 110, 12, -40, 130, 1600);
+            static constexpr int kThoughts[BooPet::kFigures] = {
+                BooPetIcons::kKaffee, BooPetIcons::kHantel, BooPetIcons::kSeife, BooPetIcons::kMond, BooPetIcons::kHerz,
+                BooPetIcons::kFragezeichen, BooPetIcons::kBall, BooPetIcons::kZzz, BooPetIcons::kPizza, BooPetIcons::kKrone};
+            Emit(kThoughts[pet_.figure()], 306, 112, 12, -34, 150, 1900);
         } else if (stage == 1) {
             shake_head_ms_ = 500;
         }
         Play(stage == 0 ? Sound::kTap : Sound::kSad);
-        ignored_ = std::min(ignored_ + 1, 5);
+        ignored_ = needy ? std::min(ignored_ + 1, 5) : 0;
         wait_ms_ = 0;
         patience_ms_ = 45000 + Rnd(0, 30) * 1000;
         Refresh();
@@ -1963,7 +1978,7 @@ private:
     bool showing_ = false, small_ = true;
     float ball_x_ = 0, ball_y_ = 0, ball_vx_ = 0, ball_vy_ = 0;
     int rage_ms_ = 0, shakes_ = 0, growl_ms_ = 0, growl_ = 0;
-    int wait_ms_ = 0, patience_ms_ = 40000, ignored_ = 0, said_ = 3;
+    int scare_ms_ = 0, wait_ms_ = 0, patience_ms_ = 40000, ignored_ = 0, said_ = 3;
     uint32_t shake_ms_ = 0;
     lv_image_dsc_t sky_dsc_ = {};
     uint16_t* sky_pixels_ = nullptr;

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <string>
 
+#include "boo_characters.h"
 #include "boo_pet_items.h"
 
 // The pet mode's rules: what the figure needs, how it feels and what caring for it does.
@@ -45,6 +46,7 @@ public:
     static constexpr const char* kFigureNames[kFigures] = {"Sven",  "Rudi",   "Gustav", "Violetta", "Alina",
                                                            "Pixel", "Emilio", "Nougat", "Moosi",    "Angry Rick"};
     static constexpr int kNeedy = 4;   // Wants attention: gets lonely and bored faster
+    static constexpr int kSporty = 1, kTidy = 2, kShy = 5, kHungry = 8;
     static constexpr int kChild = 6;   // No beer, coffee or energy drinks for him
     static constexpr int kAngry = 9;   // Does not like to be shaken for long
     static constexpr int kGifted = 3;  // The violet one has everything from the start
@@ -158,6 +160,7 @@ public:
         return -1;
     }
     int figure() const { return figure_; }
+    const BooCharacter& character() const { return kBooCharacters[figure_ < 0 ? 0 : figure_]; }
     int FigureLevel(int f) const { return f == figure_ ? level() : own_[f].level(); }
 
     // The needs stay, level and things belong to the figure. Nobody said before which one it is:
@@ -327,19 +330,23 @@ public:
             {30, 8, 4, 15, 8}, {28, 9, 4, 14, 10}};
         const Values& v = kValues[static_cast<int>(food)];
         const float over = s_.food + v.food - 100;
+        const bool favourite = figure_ >= 0 && character().favourite_food == static_cast<int>(food);
         s_.food = Limit(s_.food + v.food);
         s_.fun = Limit(s_.fun + v.fun);
         s_.energy = Limit(s_.energy + (over > 0 ? 0 : v.energy));  // A full belly gives no strength
         s_.toilet = Limit(s_.toilet + v.toilet);
-        s_.belly = Limit(s_.belly + v.belly + (over > 0 ? over * 1.8f : 0));
+        s_.belly = Limit(s_.belly + v.belly + (over > 0 ? over * (figure_ == kHungry ? 1.0f : 1.8f) : 0));
+        if (favourite) s_.fun = Limit(s_.fun + 10);
         ++s_.meals;
         const char* text = "Mmh, danke!";
         if (s_.belly >= 60) {
             text = "Uff, das war zu viel!";
         } else if (over > 0) {
             text = "Puh, ich bin pappsatt.";
+        } else if (favourite) {
+            text = character().favourite;
         } else if (food == Food::kPizza) {
-            text = "Pizza! Mein Lieblingsessen!";
+            text = "Pizza! Und noch so schön warm!";
         } else if (food == Food::kBurger) {
             text = "Mjam, saftig!";
         } else if (food == Food::kCake) {
@@ -374,6 +381,10 @@ public:
         s_.belly = Limit(s_.belly + v.belly);
         if (awake) kick_ += drink == Drink::kEnergy ? 45 : 30;
         if (drink == Drink::kBeer) tipsy_ += 35;
+        if (figure_ >= 0 && character().favourite_drink == static_cast<int>(drink)) {
+            s_.fun = Limit(s_.fun + 8);
+            return Done(Act::kDrink, character().favourite, 1, 8);
+        }
         return Done(Act::kDrink, v.text, 1, 8);
     }
 
@@ -401,6 +412,10 @@ public:
         s_.piles = 0;
         s_.puddle = false;
         s_.fun = Limit(s_.fun + 4);
+        if (figure_ == kTidy) {
+            s_.fun = Limit(s_.fun + 12);
+            return Done(Act::kWash, "Endlich! Blitzblank, so gehört sich das.", 3, chance);
+        }
         return Done(Act::kWash, "Alles sauber und frisch!", 3, chance);
     }
 
@@ -424,10 +439,8 @@ public:
         const bool enough = s_.love >= 99;
         s_.love = Limit(s_.love + 7);
         s_.fun = Limit(s_.fun + 1);
-        if (figure_ == kNeedy) {
-            static constexpr const char* kLines[] = {"Endlich! Ich dachte schon, du hast mich vergessen.", "Mehr davon, bitte!",
-                                                     "Du bist ja doch süß!", "Hach, das tut gut.", "Genau so. Nicht aufhören!"};
-            return Done(Act::kStroke, kLines[lonely ? 0 : 1 + Random(4)], enough ? 0 : 1);
+        if (figure_ >= 0 && !lonely) {
+            return Done(Act::kStroke, character().stroked[Random(3)], enough ? 0 : 1);
         }
         return Done(Act::kStroke, lonely ? "Endlich! Das tut gut." : enough ? "Hihi, das kitzelt!"
                                                                            : "Das mag ich!",
@@ -470,7 +483,7 @@ public:
         points = std::clamp(points, 0, 60);
         s_.fun = Limit(s_.fun + 10 + std::min(points, 15) * 2.0f);
         s_.love = Limit(s_.love + 5);
-        s_.energy = Limit(s_.energy - 6);
+        s_.energy = Limit(s_.energy - (figure_ == kChild ? 4 : 6));
         s_.food = Limit(s_.food - 3);
         ++s_.games;
         const bool record = counts_for_record && points > s_.record;
@@ -495,7 +508,8 @@ public:
         reps = std::clamp(reps, 0, 99);
         if (reps == 0) return Refuse("Beim nächsten Mal machst du mit!");
         s_.strength += reps;
-        s_.energy = Limit(s_.energy - 10);
+        s_.energy = Limit(s_.energy - (figure_ == kSporty ? 6 : 10));
+        if (figure_ == kSporty) s_.fun = Limit(s_.fun + 12);
         s_.food = Limit(s_.food - 7);
         s_.clean = Limit(s_.clean - 6);
         s_.fun = Limit(s_.fun + 6);
@@ -614,7 +628,7 @@ public:
                 names += (names.empty() ? "" : ", ") + std::string(BooPetItems::kItems[s_.worn[i]].name);
             }
         }
-        json += "],\"traegt\":\"" + names + "\",\"figur\":" + std::to_string(figure_) + ",\"figuren\":[";
+        json += "],\"traegt\":\"" + names + "\",\"charakter\":\"" + (figure_ < 0 ? "" : character().kind) + "\",\"figur\":" + std::to_string(figure_) + ",\"figuren\":[";
         for (int i = 0; i < kFigures; i++) {
             json += (i > 0 ? "," : "") + std::to_string(FigureLevel(i));
         }
@@ -759,12 +773,13 @@ private:
         const float pace = (s_.sleeping ? 0.35f : 1.0f) * (away ? 0.6f : 1.0f) * hours;
         // Being away leaves it needy, but not desperate
         const float floor = away ? 12 : 0;
-        Fall(s_.food, 7 * pace * Help(BooPetItems::kFood), floor);
-        Fall(s_.fun, (figure_ == kNeedy ? 10 : 7) * pace * Help(BooPetItems::kFun), floor);
-        Fall(s_.love, (figure_ == kNeedy ? 12 : 6) * pace * Help(BooPetItems::kLove), floor);
-        Fall(s_.clean, (3 + 8 * s_.piles + (s_.puddle ? 5 : 0)) * pace * Help(BooPetItems::kClean), floor);
+        const BooCharacter& c = character();
+        Fall(s_.food, 7 * c.food * pace * Help(BooPetItems::kFood), floor);
+        Fall(s_.fun, 7 * c.fun * pace * Help(BooPetItems::kFun), floor);
+        Fall(s_.love, 6 * c.love * pace * Help(BooPetItems::kLove), floor);
+        Fall(s_.clean, (3 + 8 * s_.piles + (s_.puddle ? 5 : 0)) * c.clean * pace * Help(BooPetItems::kClean), floor);
         if (!s_.sleeping) {
-            Fall(s_.energy, 5 * pace * Help(BooPetItems::kEnergy), 0);
+            Fall(s_.energy, 5 * c.energy * pace * Help(BooPetItems::kEnergy), 0);
         }
         s_.belly = Limit(s_.belly - 14 * hours);
         kick_ = std::max(0.0f, kick_ - 25 * hours);

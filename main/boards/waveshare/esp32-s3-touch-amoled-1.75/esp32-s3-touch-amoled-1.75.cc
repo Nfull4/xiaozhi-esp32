@@ -2427,7 +2427,7 @@ private:
             });
         mcp_server.AddTool("self.pet.status",
             "Your own state as a virtual pet: mood, food, fun, energy, cleanliness, love (0 bad, 100 "
-            "good), toilet, bladder and belly ache (0 good, 100 bad), level. Use it when the user asks how you "
+            "good), toilet, bladder and belly ache (0 good, 100 bad), level, and your character. Speak like that character. Use it when the user asks how you "
             "are, whether you are hungry, tired or need something. Answer in the first person.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue { return display_->PetJson(); });
         mcp_server.AddTool("self.pet.care",
