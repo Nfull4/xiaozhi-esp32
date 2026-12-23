@@ -22,6 +22,12 @@
 
 #define TAG "Application"
 
+#if CONFIG_BOO_PET_ONLY
+static constexpr bool kNoConversations = true;
+#else
+static constexpr bool kNoConversations = false;
+#endif
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -938,7 +944,7 @@ void Application::HandleToggleChatEvent() {
         return;
     }
 
-    if (!protocol_) {
+    if (kNoConversations || !protocol_) {
         ESP_LOGE(TAG, "Protocol not initialized");
         return;
     }
@@ -998,7 +1004,7 @@ void Application::HandleStartListeningEvent() {
         return;
     }
 
-    if (!protocol_) {
+    if (kNoConversations || !protocol_) {
         ESP_LOGE(TAG, "Protocol not initialized");
         return;
     }
@@ -1035,7 +1041,7 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (!protocol_) {
+    if (kNoConversations || !protocol_) {
         return;
     }
 
@@ -1538,7 +1544,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
-    if (!protocol_) {
+    if (kNoConversations || !protocol_) {
         return;
     }
 

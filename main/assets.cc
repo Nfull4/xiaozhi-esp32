@@ -108,7 +108,11 @@ bool Assets::LoadSrmodelsFromIndex(Assets* assets, cJSON* root) {
         need_delete_root = true;
     }
 
+#if CONFIG_BOO_PET_ONLY
+    cJSON* srmodels = nullptr;  // Nobody listens
+#else
     cJSON* srmodels = cJSON_GetObjectItem(root, "srmodels");
+#endif
     if (cJSON_IsString(srmodels)) {
         std::string srmodels_file = srmodels->valuestring;
         if (assets->GetAssetData(srmodels_file, ptr, size)) {

@@ -79,6 +79,7 @@ void AudioService::Initialize(AudioCodec* codec) {
         }
     }
 
+#if !CONFIG_BOO_PET_ONLY  // The pet never listens
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
     audio_engine_ = std::make_unique<AfeAudioEngine>();
 #else
@@ -99,6 +100,7 @@ void AudioService::Initialize(AudioCodec* codec) {
             callbacks_.on_wake_word_detected(wake_word);
         }
     });
+#endif
 
     esp_timer_create_args_t audio_power_timer_args = {
         .callback =
