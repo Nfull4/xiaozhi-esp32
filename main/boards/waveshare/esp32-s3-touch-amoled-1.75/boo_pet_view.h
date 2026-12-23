@@ -11,6 +11,7 @@
 #include "boo_pet.h"
 #include "boo_pet_gear.h"
 #include "boo_pet_icons.h"
+#include "boo_pet_sky.h"
 
 // The pet mode's screen: the normal figure with its needs on the round edge, seven buttons along
 // the bottom, thought bubble, moods and little scenes. Needs LVGL only, runs in the host preview
@@ -23,9 +24,13 @@ public:
         std::function<void()> changed;             // The state should be saved soon
         std::function<void(const char*)> face;     // For figures with several faces
         std::function<void()> bars;                // The bars were shown or hidden
+        std::function<void(bool)> sky;             // Something is behind the figure now, or black again
     };
 
     BooPetView(BooPet& pet, Callbacks callbacks) : pet_(pet), cb_(std::move(callbacks)) {}
+    ~BooPetView() { std::free(sky_pixels_); }
+    BooPetView(const BooPetView&) = delete;
+    BooPetView& operator=(const BooPetView&) = delete;
 
     // box holds the figure, image is the picture inside
     void Create(lv_obj_t* screen, lv_obj_t* box, lv_obj_t* image) {
@@ -148,6 +153,18 @@ public:
         }
     }
 
+    // The sky of this time of day, otherwise black
+    bool sky() const { return sky_on_; }
+    void SetSky(bool on) {
+        if (sky_on_ != on) {
+            sky_on_ = on;
+            if (visible()) {
+                UpdateSky(true);
+                BuildScenery();
+            }
+        }
+    }
+
     // Shaking counts as an exercise, otherwise it makes the figure dizzy
     bool OnShake() {
         if (!visible()) {
@@ -256,6 +273,7 @@ public:
 
     void SceneryChanged() {
         if (visible()) {
+            UpdateSky(true);
             BuildScenery();
         }
     }
@@ -270,6 +288,7 @@ public:
             if (refresh_ms_ > 10000) {
                 refresh_ms_ = 0;
                 Refresh();
+                UpdateSky(false);
             }
             return;
         }
@@ -279,6 +298,7 @@ public:
         if (refresh_ms_ >= 1000) {
             refresh_ms_ = 0;
             Refresh();
+            UpdateSky(false);
             if (scene_ == Scene::kNone && menu_ == Menu::kMain && idle_ms_ > 4000 && toast_ms_ <= 0 &&
                 pet_.MayDiscover()) {
                 Do(pet_.Discover());
@@ -397,20 +417,12 @@ private:
         lv_obj_set_size(back_, 466, 466);
         lv_obj_remove_flag(back_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_move_to_index(back_, lv_obj_get_index(box_));  // Behind the figure
+        sky_ = lv_image_create(back_);
+        Hide(sky_, true);
         for (auto& d : decor_) {
             d = Icon(back_, BooPetIcons::kStern, 100);
             Hide(d, true);
         }
-
-        // Lies on the picture and moves with it
-        tint_ = lv_obj_create(box_);
-        lv_obj_remove_style_all(tint_);
-        lv_obj_set_size(tint_, 336, 336);
-        lv_obj_add_flag(tint_, LV_OBJ_FLAG_FLOATING);  // Does not change the size of the box
-        lv_obj_center(tint_);
-        lv_obj_set_style_bg_opa(tint_, LV_OPA_COVER, 0);
-        lv_obj_set_style_blend_mode(tint_, LV_BLEND_MODE_MULTIPLY, 0);
-        Hide(tint_, true);
 
         root_ = lv_obj_create(screen_);
         lv_obj_remove_style_all(root_);
@@ -559,6 +571,8 @@ private:
         t_ = 0;
         ClearParticles();
         find_ = -1;  // It is in the bag already
+        shown_tint_ = 0;
+        UpdateSky(true);
         BuildGear();
         Finish();
         BuildScenery();
@@ -581,8 +595,8 @@ private:
         Hide(back_, true);
         Hide(toast_, true);
         toast_ms_ = 0;
-        shown_tint_ = -1;
-        Hide(tint_, true);
+        ShowTint(0);
+        FreeSky();
         lv_obj_set_style_opa(box_, LV_OPA_COVER, 0);
         lv_obj_set_style_translate_x(box_, 0, 0);
         lv_image_set_rotation(image_, base_rotation_);
@@ -1095,11 +1109,11 @@ private:
             lv_obj_align(o, LV_ALIGN_CENTER, static_cast<int>(std::lround(mx)), static_cast<int>(std::lround(my)));
             lv_image_set_pivot(o, static_cast<int>(std::lround(w / 2.0f - mx)), static_cast<int>(std::lround(h / 2.0f - my)));
         }
-        // From the head to the hand, the hand is in front, and the tint colours everything
+        // From the head to the hand, the hand is in front
         for (int i = 0; i < BooPetItems::kPal; i++) {
             if (gear_[i] != nullptr) lv_obj_move_to_index(gear_[i], -1);
         }
-        lv_obj_move_to_index(tint_, -1);
+        ShowTint(shown_tint_);
         MeasureOverhang();
         gear_turn_ = 0;
     }
@@ -1252,12 +1266,7 @@ private:
                  : m == BooPet::Mood::kDirty ? 6 : 0;
         }
         if (tint != shown_tint_) {
-            shown_tint_ = tint;
-            // Multiplied, so that the black around the figure stays black
-            static constexpr uint32_t kTint[] = {0xFFFFFF, 0x4858A8, 0xC4F0AC, 0xD8F4C0,
-                                                 0xFF8070, 0xA0B4EC, 0xD0AC80};
-            lv_obj_set_style_bg_color(tint_, lv_color_hex(kTint[tint]), 0);
-            Hide(tint_, tint == 0);
+            ShowTint(tint);
         }
         if (!lv_obj_has_flag(bubble_, LV_OBJ_FLAG_HIDDEN)) {
             const int by = static_cast<int>(std::lround(4 * std::sin(2.2 * t)));
@@ -1265,6 +1274,84 @@ private:
             lv_obj_set_pos(bubble_dot_[1], 306, 162 + by / 2);
             lv_obj_set_pos(bubble_dot_[0], 295, 176 + by / 3);
         }
+    }
+
+    // Colours the figure and what it wears, but nothing around it
+    void ShowTint(int tint) {
+        static constexpr struct { uint32_t color; lv_opa_t opa; } kTint[] = {
+            {0, 0}, {0x182050, 120}, {0x6FB050, 90}, {0x90C060, 70}, {0xD02818, 85}, {0x4860B0, 80}, {0x6A4A20, 95}};
+        shown_tint_ = tint;
+        const auto apply = [tint](lv_obj_t* o) {
+            lv_obj_set_style_image_recolor(o, lv_color_hex(kTint[tint].color), 0);
+            lv_obj_set_style_image_recolor_opa(o, kTint[tint].opa, 0);
+        };
+        apply(image_);
+        for (int i = 0; i < BooPetItems::kPal; i++) {
+            if (gear_[i] != nullptr) apply(gear_[i]);
+        }
+    }
+
+    // ------------------------------------------------------------------ sky
+    float Hour() const {
+        const int64_t now = pet_.state().last;  // Local wall clock
+        return now > 0 ? static_cast<float>(now % 86400) / 3600.0f : 12.0f;
+    }
+    // Celestial things are part of the sky, the twinkling stars come at night only
+    bool ShowsDecor(int icon) const {
+        if (sky_pixels_ == nullptr) return true;
+        if (icon == BooPetIcons::kSonne || icon == BooPetIcons::kMond) return false;
+        return icon != BooPetIcons::kStern || shown_scenery_ == BooPetSky::kSpace || BooPetSky::Daylight(Hour()) < 0.4f;
+    }
+    void UpdateSky(bool anew) {
+        if (!sky_on_) {
+            FreeSky();
+            return;
+        }
+        const int scene = std::clamp(pet_.state().scene, 0, BooPet::kScenes - 1);
+        const int step = BooPetSky::Step(scene, Hour());
+        if (!anew && step == sky_step_) {
+            return;
+        }
+        if (sky_pixels_ == nullptr) {
+            constexpr size_t kBytes = BooPetSky::kSize * BooPetSky::kSize * 2;
+            sky_pixels_ = static_cast<uint16_t*>(std::malloc(kBytes));
+            if (sky_pixels_ == nullptr) {
+                return;  // Stays black
+            }
+            sky_dsc_ = {};
+            sky_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
+            sky_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+            sky_dsc_.header.w = sky_dsc_.header.h = BooPetSky::kSize;
+            sky_dsc_.header.stride = BooPetSky::kSize * 2;
+            sky_dsc_.data_size = kBytes;
+            sky_dsc_.data = reinterpret_cast<const uint8_t*>(sky_pixels_);
+            sky_step_ = -1;
+        }
+        if (step != sky_step_) {
+            sky_step_ = step;
+            BooPetSky::Draw(sky_pixels_, scene, Hour());
+            lv_image_cache_drop(&sky_dsc_);
+        }
+        lv_image_set_src(sky_, &sky_dsc_);
+        Hide(sky_, false);
+        lv_obj_invalidate(sky_);
+        if (cb_.sky) cb_.sky(true);
+        for (int i = 0; i < kDecor; i++) {
+            const void* src = lv_image_get_src(decor_[i]);
+            const int icon = static_cast<int>(static_cast<const lv_image_dsc_t*>(src) - BooPetIcons::kIcons);
+            Hide(decor_[i], !ShowsDecor(icon));
+        }
+    }
+    void FreeSky() {
+        if (sky_pixels_ == nullptr) {
+            return;
+        }
+        Hide(sky_, true);
+        lv_image_set_src(sky_, &BooPetIcons::kIcons[0]);  // Lets go of the picture
+        lv_image_cache_drop(&sky_dsc_);
+        std::free(sky_pixels_);
+        sky_pixels_ = nullptr;
+        if (cb_.sky) cb_.sky(false);
     }
 
     // Small signs around the figure now and then
@@ -1405,7 +1492,14 @@ private:
              {BooPetIcons::kStern, 130, 80, 50}, {BooPetIcons::kStern, 350, 200, 45}, {BooPetIcons::kStern, 398, 195, 65}, {BooPetIcons::kStern, 112, 290, 45}}};
         shown_scenery_ = std::clamp(pet_.state().scene, 0, BooPet::kScenes - 1);
         for (int i = 0; i < kDecor; i++) {
-            const Item& item = kItems[shown_scenery_][i];
+            Item item = kItems[shown_scenery_][i];
+            if (sky_pixels_ != nullptr && shown_scenery_ == 1 && item.icon == BooPetIcons::kBlume) {
+                item.y += 16;  // On the ground
+            }
+            if (sky_pixels_ != nullptr && shown_scenery_ == 2 && (item.icon == BooPetIcons::kMuschel || item.icon == BooPetIcons::kBall)) {
+                item.x += item.x < 233 ? 40 : -34;
+                item.y += 40;
+            }
             SetIcon(decor_[i], item.icon);
             lv_image_set_scale(decor_[i], item.scale);
             lv_image_set_rotation(decor_[i], 0);
@@ -1413,7 +1507,7 @@ private:
             decor_x_[i] = item.x;
             decor_y_[i] = item.y;
             Place(decor_[i], item.x, item.y);
-            Hide(decor_[i], false);
+            Hide(decor_[i], !ShowsDecor(item.icon));
         }
     }
 
@@ -1460,7 +1554,7 @@ private:
     Callbacks cb_;
     lv_obj_t *screen_ = nullptr, *box_ = nullptr, *image_ = nullptr;
     lv_obj_t *badge_ = nullptr, *badge_icon_ = nullptr;
-    lv_obj_t *back_ = nullptr, *root_ = nullptr, *tint_ = nullptr;
+    lv_obj_t *back_ = nullptr, *root_ = nullptr, *sky_ = nullptr;
     lv_obj_t *decor_[kDecor] = {}, *meter_[kMeters] = {}, *meter_icon_[kMeters] = {};
     lv_obj_t *pile_[BooPet::kMaxPiles] = {}, *bubble_ = nullptr, *bubble_icon_ = nullptr, *bubble_dot_[2] = {};
     lv_obj_t *prop_ = nullptr, *count_ = nullptr, *toast_ = nullptr;
@@ -1468,6 +1562,10 @@ private:
     lv_obj_t *level_ = nullptr, *level_badge_ = nullptr, *level_number_ = nullptr;
     int shown_level_ = 0, tap_x_ = 0, tap_y_ = 0;
     uint32_t tap_ms_ = 0;
+    lv_image_dsc_t sky_dsc_ = {};
+    uint16_t* sky_pixels_ = nullptr;
+    int sky_step_ = -1;
+    bool sky_on_ = true;
     bool bars_ = true, tapped_ = false;
     uint32_t meter_color_[kMeters] = {};
     lv_obj_t* count_dot_[kCountDots] = {};
@@ -1483,7 +1581,7 @@ private:
     int score_ = 0, target_ms_ = 0, rep_ms_ = 0, star_x_ = 0, star_y_ = 0, rps_yours_ = 0, rps_mine_ = 0;
     int toast_ms_ = 0, hop_ms_ = 0, shake_head_ms_ = 0, mood_ms_ = 0;
     uint32_t t_ = 0, refresh_ms_ = 0, idle_ms_ = 0, seed_ = 4711;
-    int base_rotation_ = 0, shown_tint_ = -1, touch_x_ = 233, touch_y_ = 170;
+    int base_rotation_ = 0, shown_tint_ = 0, touch_x_ = 233, touch_y_ = 170;
     std::string after_text_, find_text_;
     int find_ = -1;  // Waits to be shown
     lv_obj_t *found_ = nullptr, *gear_[BooPetItems::kSlots] = {};

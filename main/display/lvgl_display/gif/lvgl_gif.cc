@@ -1,4 +1,5 @@
 #include "lvgl_gif.h"
+#include "gif_key_out.h"
 #include <esp_log.h>
 #include <cstring>
 
@@ -35,6 +36,7 @@ LvglGif::LvglGif(const lv_img_dsc_t* img_dsc)
     }
 
     loaded_ = true;
+    KeyOut();
     ESP_LOGD(TAG, "GIF loaded from image descriptor: %dx%d", gif_->width, gif_->height);
 }
 
@@ -169,6 +171,12 @@ void LvglGif::SetFrameCallback(std::function<void()> callback) {
     frame_callback_ = callback;
 }
 
+void LvglGif::KeyOut() {
+    if (key_out_ && loaded_ && gif_ && gif_->canvas) {
+        GifKeyOut::Run(gif_->canvas, gif_->width, gif_->height);
+    }
+}
+
 void LvglGif::NextFrame() {
     if (!loaded_ || !gif_ || !playing_) {
         return;
@@ -223,6 +231,7 @@ void LvglGif::NextFrame() {
     // Render current frame
     if (gif_->canvas) {
         gd_render_frame(gif_, gif_->canvas);
+        KeyOut();
         
         // Call frame callback if set
         if (frame_callback_) {

@@ -80,7 +80,15 @@ public:
      */
     void SetFrameCallback(std::function<void()> callback);
 
+    // Makes the black around the figure transparent, for all animations until it is switched off.
+    // With the display lock held.
+    static void SetKeyOut(bool on) { key_out_ = on; }
+    // Applies it to the frame that is shown now
+    void KeyOut();
+
 private:
+    static inline bool key_out_ = false;
+
     // GIF decoder instance
     gd_GIF* gif_;
     

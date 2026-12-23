@@ -212,7 +212,7 @@ esp_err_t HandlePicture(httpd_req_t* req) {
 
 // Body, all optional: {"volume":0-100,"brightness":5-100,"dim_min":0-1440,"off_min":0-1440,
 // "orient_mode":0-2,"orient_dir":-1|1,"orient_calibrate":true,"assets_url":"http://...",
-// "pet":{"do":"apfel","show":0|1,"szene":0-4,"ton":0|1,"erinnern":0|1,"leiste":0|1,"figur":"kind","neu":true},
+// "pet":{"do":"apfel","show":0|1,"szene":0-4,"ton":0|1,"erinnern":0|1,"leiste":0|1,"himmel":0|1,"figur":"kind","neu":true},
 // "say":"up to 200 bytes, spoken by the server's voice","boot_mode":0-2,"wake":{"text":"...","ph":["..."],"thr":0.2},"wake_mode":0-2 (0 off, 1 always,
 // 2 only on USB power),"shake":0|1,"shake_test":true,"offline_test":1 (once, at the next start),
 // "use_mode":0 both|1 assistant only|2 pet only,
@@ -333,6 +333,7 @@ Applied Apply(const std::string& body) {
         pet.remind = number("erinnern", 1);
         pet.wear = number("ziehe", BooPetItems::kCount - 1);
         pet.bars = number("leiste", 1);
+        pet.sky = number("himmel", 1);
         const cJSON* figure = cJSON_GetObjectItem(item, "figur");
         pet.figure = cJSON_IsString(figure) ? figure->valuestring : "";
         pet.restart = cJSON_IsTrue(cJSON_GetObjectItem(item, "neu"));

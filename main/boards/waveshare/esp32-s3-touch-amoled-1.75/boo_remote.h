@@ -29,6 +29,7 @@ struct PetCommand {
     int remind = -1;
     int wear = -1;  // Puts this thing on or takes it off
     int bars = -1;          // Needs and level around the edge
+    int sky = -1;           // Sky of this time of day behind the figure
     std::string figure;     // Which one is shown, each has its own level and things
     bool restart = false;
 };

@@ -582,6 +582,9 @@ public:
             pet_view_->SetBars(command.bars != 0);
             ShowTopBar();
         }
+        if (command.sky >= 0 && pet_view_ != nullptr) {
+            pet_view_->SetSky(command.sky != 0);
+        }
         if (pet_view_ != nullptr) {
             pet_view_->SceneryChanged();
         }
@@ -611,6 +614,7 @@ public:
         std::string json = pet_.Json(PetNow());
         json += ",\"offen\":" + std::string(pet_view_ != nullptr && pet_view_->active() ? "true" : "false") +
                 ",\"erinnern\":" + (pet_remind_ ? "true" : "false") +
+                ",\"himmel\":" + (pet_view_ == nullptr || pet_view_->sky() ? "true" : "false") +
                 ",\"leiste\":" + (pet_view_ == nullptr || pet_view_->bars() ? "true" : "false") +
                 ",\"takt_ms\":" + std::to_string(static_cast<int>(pet_average_ms_)) + ",\"bild_ms\":" + std::to_string(pet_slowest_ms_) + ",\"antwort\":\"" + pet_text_ + "\"}";
         return json;
@@ -619,7 +623,7 @@ public:
     // Main task only, writes to the settings memory
     void SavePet() {
         std::string state, left;
-        bool remind = true, bars = true;
+        bool remind = true, bars = true, sky = true;
         int figure = -1, left_figure = -1;
         {
             DisplayLockGuard lock(this);
@@ -629,6 +633,7 @@ public:
             state = pet_.Save();
             figure = pet_.figure();
             bars = pet_view_->bars();
+            sky = pet_view_->sky();
             left_figure = pet_left_figure_;
             pet_left_figure_ = -1;
             if (left_figure >= 0) {
@@ -648,6 +653,7 @@ public:
         settings.SetInt("figure", figure);
         settings.SetInt("remind", remind ? 1 : 0);
         settings.SetInt("bars", bars ? 1 : 0);
+        settings.SetInt("sky", sky ? 1 : 0);
     }
 
     void PlayGesture(BooGesture::Kind kind) {
@@ -735,7 +741,7 @@ private:
     static constexpr int kPetFastMs = 60;
 
     void CreatePet() {
-        bool bars = true;
+        bool bars = true, sky = true;
         {
             Settings settings("pet", false);
             // The things have their own key, so that an older version still understands the rest
@@ -749,6 +755,7 @@ private:
             pet_.KnowFigure(settings.GetInt("figure", -1));
             pet_remind_ = settings.GetInt("remind", 1) != 0;
             bars = settings.GetInt("bars", 1) != 0;
+            sky = settings.GetInt("sky", 1) != 0;
         }
         pet_.Seed(esp_random());
         use_mode_ = std::clamp<int>(Settings("display", false).GetInt("use_mode", 0), 0, BooRemote::kPetOnly);
@@ -766,6 +773,12 @@ private:
             });
         };
         callbacks.changed = [this]() { pet_dirty_ = true; };
+        callbacks.sky = [this](bool behind) {
+            LvglGif::SetKeyOut(behind);
+            if (gif_controller_) {
+                gif_controller_->KeyOut();
+            }
+        };
         callbacks.bars = [this]() {
             pet_dirty_ = true;
             ShowTopBar();
@@ -778,6 +791,7 @@ private:
         pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
         pet_view_->Create(lv_screen_active(), emoji_box_, emoji_image_);
         pet_view_->SetBars(bars);
+        pet_view_->SetSky(sky);
         if (use_mode_ == BooRemote::kPetOnly) {
             pet_view_->SetActive(true);
             pet_view_->Suspend(true);  // Comes as soon as the start is over
@@ -2248,7 +2262,7 @@ private:
             display_->SetPetFigure(command.figure);
         }
         if (command.scene >= 0 || command.sound >= 0 || command.remind >= 0 || command.restart ||
-            command.wear >= 0 || command.bars >= 0) {
+            command.wear >= 0 || command.bars >= 0 || command.sky >= 0) {
             display_->ChangePet(command);
         }
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
