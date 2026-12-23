@@ -44,6 +44,7 @@ public:
                                                          "rick"};
     static constexpr const char* kFigureNames[kFigures] = {"Sven",  "Rudi",   "Gustav", "Violetta", "Alina",
                                                            "Pixel", "Emilio", "Nougat", "Moosi",    "Angry Rick"};
+    static constexpr int kNeedy = 4;   // Wants attention: gets lonely and bored faster
     static constexpr int kChild = 6;   // No beer, coffee or energy drinks for him
     static constexpr int kAngry = 9;   // Does not like to be shaken for long
     static constexpr int kGifted = 3;  // The violet one has everything from the start
@@ -143,7 +144,7 @@ public:
         if (s_.food < 30) return Mood::kHungry;
         if (s_.energy < 20) return Mood::kTired;
         if (s_.clean < 30 || s_.piles > 0 || s_.puddle) return Mood::kDirty;
-        if (s_.love < 28) return Mood::kLonely;
+        if (s_.love < (figure_ == kNeedy ? 45 : 28)) return Mood::kLonely;
         if (s_.fun < 28) return Mood::kBored;
         return s_.food + s_.fun + s_.energy + s_.clean + s_.love >= 330 ? Mood::kHappy
                                                                         : Mood::kContent;
@@ -423,6 +424,11 @@ public:
         const bool enough = s_.love >= 99;
         s_.love = Limit(s_.love + 7);
         s_.fun = Limit(s_.fun + 1);
+        if (figure_ == kNeedy) {
+            static constexpr const char* kLines[] = {"Endlich! Ich dachte schon, du hast mich vergessen.", "Mehr davon, bitte!",
+                                                     "Du bist ja doch süß!", "Hach, das tut gut.", "Genau so. Nicht aufhören!"};
+            return Done(Act::kStroke, kLines[lonely ? 0 : 1 + Random(4)], enough ? 0 : 1);
+        }
         return Done(Act::kStroke, lonely ? "Endlich! Das tut gut." : enough ? "Hihi, das kitzelt!"
                                                                            : "Das mag ich!",
                     enough ? 0 : 1);
@@ -754,8 +760,8 @@ private:
         // Being away leaves it needy, but not desperate
         const float floor = away ? 12 : 0;
         Fall(s_.food, 7 * pace * Help(BooPetItems::kFood), floor);
-        Fall(s_.fun, 7 * pace * Help(BooPetItems::kFun), floor);
-        Fall(s_.love, 6 * pace * Help(BooPetItems::kLove), floor);
+        Fall(s_.fun, (figure_ == kNeedy ? 10 : 7) * pace * Help(BooPetItems::kFun), floor);
+        Fall(s_.love, (figure_ == kNeedy ? 12 : 6) * pace * Help(BooPetItems::kLove), floor);
         Fall(s_.clean, (3 + 8 * s_.piles + (s_.puddle ? 5 : 0)) * pace * Help(BooPetItems::kClean), floor);
         if (!s_.sleeping) {
             Fall(s_.energy, 5 * pace * Help(BooPetItems::kEnergy), 0);

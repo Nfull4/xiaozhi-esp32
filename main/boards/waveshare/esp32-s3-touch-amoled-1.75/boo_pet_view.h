@@ -99,6 +99,7 @@ public:
             return;
         }
         idle_ms_ = 0;
+        wait_ms_ = 0;
         if (scene_ == Scene::kStars) {
             CatchStar(x, y);
             return;
@@ -228,6 +229,8 @@ public:
             Toast(text, 2600);
         }
         after_text_ = r.text;
+        wait_ms_ = 0;
+        if (r.ok() && r.act != BooPet::Act::kStroke && r.act != BooPet::Act::kDiscover) ignored_ = 0;
         if (r.found >= 0) {
             find_ = r.found;
             find_text_ = r.found_text;
@@ -261,6 +264,15 @@ public:
                 SetIcon(prop_, BooPetIcons::kPille);
                 break;
             case BooPet::Act::kStroke:
+                if (Pouting()) {  // Forgives, but not at once
+                    ignored_ = ignored_ > 3 ? 3 : 0;
+                    Toast(ignored_ > 0 ? "Hm. Ein bisschen mehr musst du schon tun." : "Na gut, ich verzeihe dir!", 2600);
+                    if (ignored_ > 0) {
+                        Play(Sound::kSad);
+                        break;
+                    }
+                }
+                ignored_ = 0;
                 if (rage_ms_ > 0) {
                     rage_ms_ -= 7000;
                     Toast(rage_ms_ > 0 ? "Grrr!" : "Na gut. Wieder Freunde.", 2200);
@@ -335,6 +347,7 @@ public:
         }
         t_ += ms;
         StepRage(static_cast<int>(ms));
+        StepAttention(static_cast<int>(ms));
         idle_ms_ += ms;
         refresh_ms_ += ms;
         if (refresh_ms_ >= 1000) {
@@ -749,7 +762,7 @@ private:
         Hide(puddle_, !s.puddle || playing());
         const auto m = Mood();
         if (cb_.face) {
-            cb_.face(BooPet::MoodFace(m));
+            cb_.face(Pouting() ? "sad" : BooPet::MoodFace(m));
         }
         SetIcon(bubble_icon_, MoodIcon(m));
         const bool quiet = scene_ != Scene::kNone;
@@ -1358,6 +1371,43 @@ private:
         growl_ms_ = 2600;
         Refresh();
     }
+    // ------------------------------------------------------------------ attention
+    bool Pouting() const { return pet_.figure() == BooPet::kNeedy && ignored_ >= 3 && !pet_.state().sleeping; }
+    // Whoever does not look after this one gets reminded, and in the end it sulks
+    void StepAttention(int ms) {
+        if (pet_.figure() != BooPet::kNeedy || pet_.state().sleeping || pet_.state().sick) {
+            wait_ms_ = ignored_ = 0;
+            return;
+        }
+        if (scene_ != Scene::kNone || menu_ != Menu::kMain) {
+            wait_ms_ = 0;
+            return;
+        }
+        if ((wait_ms_ += ms) < patience_ms_ || toast_ms_ > 0) {
+            return;
+        }
+        static constexpr const char* kLines[3][4] = {
+            {"Na, was machst du gerade?", "Wie findest du mein Kleid?", "Erzähl mir was!", "Spielst du was mit mir?"},
+            {"Hallo? Ich bin auch noch da!", "Du beachtest mich gar nicht.", "Einmal streicheln, bitte!", "Schau mich mal an!"},
+            {"Gut, dann schmolle ich eben.", "Hmpf. Ich rede nicht mehr mit dir.", "Ein Kompliment wäre jetzt nett.", "Ich warte immer noch …"}};
+        const int stage = std::min(ignored_, 2);
+        int line = Rnd(0, 2);
+        if (line >= said_) ++line;  // Not the same one again
+        said_ = line;
+        Toast(kLines[stage][line], 3400);
+        if (stage == 0) {
+            hop_ms_ = 520;
+            Emit(BooPetIcons::kHerz, 300, 110, 12, -40, 130, 1600);
+        } else if (stage == 1) {
+            shake_head_ms_ = 500;
+        }
+        Play(stage == 0 ? Sound::kTap : Sound::kSad);
+        ignored_ = std::min(ignored_ + 1, 5);
+        wait_ms_ = 0;
+        patience_ms_ = 45000 + Rnd(0, 30) * 1000;
+        Refresh();
+    }
+
     // Growls, snorts and grumbles until it has calmed down
     void StepRage(int ms) {
         if (rage_ms_ <= 0) {
@@ -1913,6 +1963,7 @@ private:
     bool showing_ = false, small_ = true;
     float ball_x_ = 0, ball_y_ = 0, ball_vx_ = 0, ball_vy_ = 0;
     int rage_ms_ = 0, shakes_ = 0, growl_ms_ = 0, growl_ = 0;
+    int wait_ms_ = 0, patience_ms_ = 40000, ignored_ = 0, said_ = 3;
     uint32_t shake_ms_ = 0;
     lv_image_dsc_t sky_dsc_ = {};
     uint16_t* sky_pixels_ = nullptr;
