@@ -159,15 +159,13 @@ public:
         }
     }
 
-    // Shaking counts as an exercise, otherwise it makes the figure dizzy
+    // Shaking is no exercise. It makes the figure dizzy, some get cross or are scared.
     bool OnShake() {
         if (!visible()) {
             return false;
         }
         idle_ms_ = 0;
-        // This one does not train when it is shaken, it gets cross. Only a training that was started
-        // on purpose counts the shakes.
-        if (pet_.figure() == BooPet::kAngry && scene_ != Scene::kTraining) {
+        if (pet_.figure() == BooPet::kAngry) {
             if (scene_ != Scene::kNone && rage_ms_ <= 0) {
                 return true;  // Let the little scene play
             }
@@ -193,13 +191,20 @@ public:
             Refresh();
             return true;
         }
-        if (scene_ == Scene::kTraining) {
-            rep_ms_ = 0;
-            score_ += 2;  // Shaking is hard work, it counts as three
-            Rep();
-        } else if (scene_ == Scene::kNone) {
-            StartTraining();
+        if (scene_ != Scene::kNone) {
+            return true;  // Let the little scene or the game play
         }
+        shake_head_ms_ = 1300;
+        if (pet_.state().sleeping) {
+            Toast("Zzz ... nicht wackeln ...", 2000);
+            return true;
+        }
+        static constexpr const char* kDizzy[] = {"Uiii, mir ist schwindlig!", "Alles dreht sich!", "Huiii!"};
+        Toast(kDizzy[Rnd(0, 2)], 2400);
+        dizzy_ms_ = 2600;
+        for (int i = 0; i < 3; i++) Emit(BooPetIcons::kStern, 180 + 53 * i, 95, Rnd(-40, 40), -50, 70, 800, i * 80, 220);
+        Play(Sound::kTap);
+        Refresh();
         return true;
     }
 
@@ -344,6 +349,7 @@ public:
         StepRage(static_cast<int>(ms));
         StepAttention(static_cast<int>(ms));
         scare_ms_ = std::max(0, scare_ms_ - static_cast<int>(ms));
+        dizzy_ms_ = std::max(0, dizzy_ms_ - static_cast<int>(ms));
         idle_ms_ += ms;
         refresh_ms_ += ms;
         if (refresh_ms_ >= 1000) {
@@ -370,7 +376,6 @@ public:
 
     int scene_id() const { return static_cast<int>(scene_); }
     bool playing() const { return Timed() || scene_ == Scene::kBall || scene_ == Scene::kMemory; }
-    bool training() const { return visible() && scene_ == Scene::kTraining; }
     bool busy() const { return scene_ != Scene::kNone; }
     void StartStars() {
         if (!visible() || busy()) return;
@@ -396,7 +401,7 @@ public:
         score_ = 0;
         rep_ms_ = 0;
         SetIcon(prop_, BooPetIcons::kHantel);
-        Toast("Tipp oder schüttle mich!", 2200);
+        Toast("Tipp mich an, so oft du kannst!", 2200);
     }
 
     static int IconOf(BooPet::Food food) { return kFoodIcons[static_cast<int>(food) + 1]; }
@@ -758,7 +763,7 @@ private:
         Hide(puddle_, !s.puddle || playing());
         const auto m = Mood();
         if (cb_.face) {
-            cb_.face(scare_ms_ > 0 ? "surprised" : Pouting() ? "sad" : BooPet::MoodFace(m));
+            cb_.face(scare_ms_ > 0 ? "surprised" : dizzy_ms_ > 0 ? "shaken" : Pouting() ? "sad" : BooPet::MoodFace(m));
         }
         SetIcon(bubble_icon_, MoodIcon(m));
         const bool quiet = scene_ != Scene::kNone;
@@ -1962,7 +1967,7 @@ private:
     bool showing_ = false, small_ = true;
     float ball_x_ = 0, ball_y_ = 0, ball_vx_ = 0, ball_vy_ = 0;
     int rage_ms_ = 0, shakes_ = 0, growl_ms_ = 0, growl_ = 0;
-    int scare_ms_ = 0, wait_ms_ = 0, patience_ms_ = 40000, ignored_ = 0, said_ = 3;
+    int scare_ms_ = 0, dizzy_ms_ = 0, wait_ms_ = 0, patience_ms_ = 40000, ignored_ = 0, said_ = 3;
     uint32_t shake_ms_ = 0;
     lv_image_dsc_t sky_dsc_ = {};
     uint16_t* sky_pixels_ = nullptr;

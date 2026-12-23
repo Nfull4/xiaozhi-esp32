@@ -183,7 +183,6 @@ private:
     bool pet_dirty_ = false;
     bool pet_face_ = false;    // SetEmotion comes from the pet itself
     bool pet_paused_ = false;  // The screen is off
-    std::atomic<bool> pet_training_{false};
     std::atomic<bool> pet_cross_{false};  // The figure on the pet screen gets angry when shaken
     int pet_left_figure_ = -1;  // Was shown before and is not saved yet
     bool pet_remind_ = true;   // Thought bubble on the normal screen
@@ -507,7 +506,6 @@ public:
 
     int pet_average_ms() const { return static_cast<int>(pet_average_ms_); }
 
-    bool pet_training() const { return pet_training_; }
     bool pet_cross() const { return pet_cross_; }
 
     bool PetShake() {
@@ -856,7 +854,7 @@ private:
         };
         callbacks.face = [this](const char* face) {
             pet_face_ = true;
-            SetEmotion(face);
+            SetEmotion(std::strcmp(face, "shaken") == 0 && !HasFace(face) ? "neutral" : face);
             pet_face_ = false;
         };
         pet_view_ = std::make_unique<BooPetView>(pet_, std::move(callbacks));
@@ -952,7 +950,6 @@ private:
         // Found a network while playing: the start with the server runs behind the pet
         const bool joining = Application::GetInstance().GetDeviceState() == kDeviceStateActivating;
         const bool free = (idle || (joining && pet_view_->visible())) && !text;
-        pet_training_ = pet_view_->training();
         pet_cross_ = pet_view_->visible() && pet_.figure() == BooPet::kAngry;
         if (pet_view_->active() && pet_view_->visible() != free) {
             if (free) {
@@ -1966,7 +1963,7 @@ private:
         ++shake_count_;
         power_save_timer_->WakeUp();
         if (display_->PetShake() || use_mode_ == BooRemote::kPetOnly) {
-            return;  // An exercise in the pet mode
+            return;  // The pet screen shows its own reaction
         }
         const bool cross = display_->PetFigure() == BooPet::kAngry;
         const auto& remark = remarks_.Next(esp_timer_get_time() / 1000, esp_random(), cross);
@@ -2010,7 +2007,7 @@ private:
             int z = 0;
             const bool measured = ReadAccel(x, y, z);
             if (measured && shake.Update(x, y, z, esp_timer_get_time() / 1000,
-                                         display_->pet_training() ? 600 : display_->pet_cross() ? 1700 : BooShakeDetector::kPauseMs) && shake_enabled_) {
+                                         display_->pet_cross() ? 1700 : BooShakeDetector::kPauseMs) && shake_enabled_) {
                 ESP_LOGI(TAG, "Shaken");
                 Application::GetInstance().Schedule([this]() { OnShaken(); });
             }
